@@ -16,7 +16,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-ROOT = pathlib.Path('/opt/perch')
+CONFIG = pathlib.Path('/etc/perch-deploy.json')
+ROOT = pathlib.Path(json.loads(CONFIG.read_text()).get('root', '/opt/perch') if CONFIG.exists() else '/opt/perch')
 VERSION = re.compile(r'^v(\d{1,9})\.(\d{1,9})\.(\d{1,9})$')
 
 class GitHub:
@@ -72,7 +73,9 @@ def version(tag: str) -> tuple[int, int, int] | None:
 def update() -> None:
     repository = os.environ.get('PERCH_REPOSITORY', '')
     api = GitHub(repository, os.environ.get('GITHUB_TOKEN', ''))
-    ROOT.mkdir(mode=0o755, exist_ok=True)
+    if not ROOT.exists():
+        ROOT.mkdir(mode=0o755)
+        ROOT.chmod(0o755)
     with (ROOT / '.updater.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         deployed = json.loads((ROOT / 'deployed.json').read_text()) if (ROOT / 'deployed.json').exists() else {'tag':'v0.0.0'}
@@ -83,6 +86,9 @@ def update() -> None:
         candidates = [(version(tag['name']), tag['name'], tag['commit']['sha']) for tag in tags if version(tag['name']) is not None]
         candidates = [candidate for candidate in candidates if candidate[0] > current]
         if not candidates:
+            if not (ROOT / 'deployed.json').exists():
+                raise RuntimeError('No stable release available for installation')
+            print('Already current:', deployed['tag'], flush=True)
             return
         _, tag, commit = max(candidates)
         if not re.fullmatch(r'[a-f0-9]{40}', commit):
@@ -91,7 +97,7 @@ def update() -> None:
         if failed_path.exists():
             failed = json.loads(failed_path.read_text())
             if failed.get('tag') == tag and failed.get('commit') == commit:
-                return
+                raise RuntimeError(f'{tag} previously failed. Inspect updater-failed.json before retrying')
         comparison = api.json('/compare/main...' + commit)
         if comparison['merge_base_commit']['sha'] != commit or comparison['ahead_by'] != 0:
             raise ValueError('Release tag is not an ancestor of main')
@@ -120,7 +126,7 @@ def update() -> None:
                     '--property=NoNewPrivileges=yes', '--property=ProtectSystem=strict', '--property=ProtectHome=yes', '--property=PrivateTmp=yes', '--property=ProtectProc=invisible',
                     '--property=ReadWritePaths='+str(scratch_path),
                     '--property=InaccessiblePaths=-/root -/etc/perch.env -/etc/awtechs-vps-mcp.env -/etc/perch-updater.env -/etc/perch-deploy -/opt/perch -/opt/awtechs-vps-mcp -/var/lib/awtechs-vps-mcp -/var/lib/perch -/run/docker.sock',
-                    '--setenv=HOME='+str(scratch_path), '--setenv=CI=true', '--setenv=PATH=/usr/local/bin:/usr/bin:/bin', '--setenv=RELEASE_VERSION='+tag[1:], '--setenv=RELEASE_COMMIT='+commit,
+                    '--setenv=HOME='+str(scratch_path), '--setenv=CI=true', '--setenv=PATH='+os.environ.get('PERCH_NODE_BIN', '/usr/local/bin')+':/usr/bin:/bin', '--setenv=RELEASE_VERSION='+tag[1:], '--setenv=RELEASE_COMMIT='+commit,
                     '/bin/bash', '/usr/local/libexec/perch-build']
                 subprocess.run(command, check=True, timeout=600, env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin'})
                 package = project / 'perch.tar.gz'
@@ -141,7 +147,8 @@ if __name__ == '__main__':
     try:
         update()
     except BlockingIOError:
-        pass
+        raise SystemExit("Updater busy")
     except Exception as error:
-        print('Perch updater failed: '+type(error).__name__, flush=True)
+        detail = str(error) if isinstance(error, (RuntimeError, ValueError)) else type(error).__name__
+        print('Perch updater failed: ' + detail, flush=True)
         raise SystemExit(1)

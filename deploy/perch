@@ -1,0 +1,24 @@
+#!/usr/bin/python3 -I
+"""Synchronous operator entry point for the systemd updater."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+if sys.argv[1:] != ['upgrade']:
+    sys.exit('Usage: sudo perch upgrade')
+if os.geteuid() != 0:
+    sys.exit('Run sudo perch upgrade')
+config = Path('/etc/perch-deploy.json')
+settings = json.loads(config.read_text()) if config.exists() else {}
+root = Path(settings.get('root', '/opt/perch'))
+print('Checking for stable Perch releases...', flush=True)
+if subprocess.call(['/usr/bin/systemctl', 'start', 'perch-update.service']):
+    sys.exit('Upgrade failed. Check journalctl -u perch-update.service -n 50')
+if subprocess.call(['/usr/bin/systemctl', 'is-active', '--quiet', settings.get('service', 'perch')]):
+    sys.exit('Perch is inactive')
+state = json.loads((root / 'deployed.json').read_text())
+if (root / 'current/COMMIT').read_text().strip() != state['commit']:
+    sys.exit('Release metadata mismatch')
+print('Installed Perch', state['tag'], state['commit'][:12])

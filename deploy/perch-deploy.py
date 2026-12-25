@@ -52,11 +52,15 @@ def main() -> None:
     if not match:
         raise RuntimeError('Only deploy <version> <sha256> <commit> is allowed')
     tag, digest, commit = match.groups()
-    ROOT.mkdir(mode=0o755, exist_ok=True)
+    if not ROOT.exists():
+        ROOT.mkdir(mode=0o755)
+        ROOT.chmod(0o755)
     with (ROOT / '.deploy.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         releases = ROOT / 'releases'
-        releases.mkdir(mode=0o755, exist_ok=True)
+        if not releases.exists():
+            releases.mkdir(mode=0o755)
+            releases.chmod(0o755)
         release = releases / f'{tag}-{commit[:12]}'
         if release.exists():
             raise RuntimeError('This release already exists; use a new version tag')
@@ -86,6 +90,10 @@ def main() -> None:
                     if member.isdev() or member.isfifo() or member.mode & 0o6000:
                         raise RuntimeError('Archive contains a forbidden file type or mode')
                 package.extractall(staged, members=members, filter='data')
+            staged.chmod(0o755)
+            for item in staged.rglob('*'):
+                if not item.is_symlink():
+                    item.chmod(0o755 if item.is_dir() or item.stat().st_mode & 0o111 else 0o644)
             metadata = json.loads((staged / 'package.json').read_text())
             if metadata.get('name') != 'perch' or metadata.get('version') != tag[1:]:
                 raise RuntimeError('Package does not match release tag')
@@ -125,8 +133,12 @@ def main() -> None:
                     if not wait_health(previous_version):
                         raise RuntimeError('Deployment failed and rollback is unhealthy')
                     print('Previous release restored', flush=True)
+                elif current.is_symlink() and current.resolve() == release:
+                    current.unlink()
                 raise
-            (ROOT / 'deployed.json').write_text(json.dumps({'tag': tag, 'commit': commit, 'sha256': digest, 'deployed_at': int(time.time())}) + '\n')
+            pending = ROOT / '.deployed-next'
+            pending.write_text(json.dumps({'tag': tag, 'commit': commit, 'sha256': digest, 'deployed_at': int(time.time())}) + '\n')
+            pending.replace(ROOT / 'deployed.json')
             print(f'Deployed Perch {tag} ({commit[:12]}); health check passed', flush=True)
 
 if __name__ == '__main__':
