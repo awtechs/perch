@@ -27,3 +27,24 @@ class UpdaterTests(unittest.TestCase):
     def test_repository_input_does_not_allow_paths_or_urls(self):
         for value in ['https://github.com/Lordeagle4/perch','Lordeagle4/perch/other','Lordeagle4/perch?x=y']:
             with self.assertRaisesRegex(ValueError, 'Invalid'):updater.GitHub(value, '')
+
+    def test_failed_release_does_not_report_success_or_rebuild(self):
+        import json
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            (root/'updater-failed.json').write_text(json.dumps({'tag':'v1.0.0','commit':'a'*40}))
+            with patch.object(updater, 'ROOT', root), patch.object(updater, 'GitHub') as api:
+                api.return_value.json.return_value = [{'name':'v1.0.0','commit':{'sha':'a'*40}}]
+                with self.assertRaisesRegex(RuntimeError, 'previously failed'):
+                    updater.update()
+                api.return_value.json.assert_called_once()
+
+    def test_no_downgrade_or_prerelease(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            (root/'deployed.json').write_text('{"tag":"v1.10.0"}')
+            with patch.object(updater, 'ROOT', root), patch.object(updater, 'GitHub') as api:
+                api.return_value.json.return_value = [{'name':name,'commit':{'sha':'a'*40}}
+                                                      for name in ('v1.9.0','v2.0.0-beta','v1.10.0')]
+                updater.update()
+                api.return_value.json.assert_called_once()

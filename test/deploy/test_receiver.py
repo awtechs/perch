@@ -90,3 +90,20 @@ class ArchiveTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'health check'): receiver.main()
                 self.assertEqual((root/'current').resolve(), previous)
                 self.assertEqual(service.call_count,4)
+
+    def test_private_umask_does_not_hide_runtime_files(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch) / 'perch'
+            payload = self.archive({'package.json': b'{"name":"perch","version":"0.2.0"}',
+                                    'COMMIT': b'a'*40, 'dist/server.js': b'ok'})
+            roots, environment, stream = self.invoke(root, payload)
+            old = os.umask(0o077)
+            try:
+                with roots, environment, stream, patch.object(receiver, 'run'), patch.object(receiver, 'wait_health', return_value=True):
+                    receiver.main()
+            finally:
+                os.umask(old)
+            for directory in (root, root/'releases', root/'current', root/'current/dist'):
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((root/'current/dist/server.js').stat().st_mode & 0o777, 0o644)
+            self.assertEqual(json.loads((root/'deployed.json').read_text())['tag'], 'v0.2.0')

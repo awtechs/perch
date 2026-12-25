@@ -50,6 +50,8 @@ See [authentication](docs/authentication.md) for client setup and [operations](d
 
 ## Deployment and updates
 
+After [bootstrap](docs/deployment.md), run `sudo perch upgrade` on the server to install the latest eligible stable release. Activation restarts Perch and interrupts running commands.
+
 Pull requests run on GitHub-hosted runners. **Do not attach a production VPS runner to a public Perch repository.** Public contribution workflows must have no production credentials or network access to the server.
 
 The optional VPS updater polls stable version tags such as `v0.2.0`. It accepts only tagged commits already on `main`, downloads that exact source, and builds and tests it as a separate unprivileged user inside a systemd sandbox. It passes no GitHub credentials, owner password or client tokens to the build. Failed builds do not reach the running service. A successful build is checksum-verified, installed as a separate release, and activated only if its health endpoint reports the expected version and commit. Failed activation restores the previous code.

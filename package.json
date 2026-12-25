@@ -30,10 +30,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Lordeagle4/perch.git"
+    "url": "git+https://github.com/awtechs/perch.git"
   },
   "bugs": {
-    "url": "https://github.com/Lordeagle4/perch/issues"
+    "url": "https://github.com/awtechs/perch/issues"
   },
-  "homepage": "https://github.com/Lordeagle4/perch#readme"
+  "homepage": "https://github.com/awtechs/perch#readme"
 }
