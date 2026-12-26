@@ -157,6 +157,10 @@ export class Store {
     this.db.prepare("UPDATE jobs SET status='failed',output=?,ended_at=? WHERE id=? AND status='approved'").run(reason, Date.now(), id);
     this.audit('runner', 'preflight_failed', id);
   }
+  queue(): Job[] {
+    this.expire();
+    return z.array(jobSchema).parse(this.db.prepare("SELECT * FROM jobs WHERE status IN ('pending','approved','running') OR id IN (SELECT id FROM jobs ORDER BY created DESC LIMIT 100) ORDER BY created DESC").all());
+  }
   recent(): Job[] {
     this.expire(); return z.array(jobSchema).parse(this.db.prepare('SELECT * FROM jobs ORDER BY created DESC LIMIT 100').all());
   }
