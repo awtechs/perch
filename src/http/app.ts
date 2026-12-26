@@ -62,7 +62,14 @@ export function application(store:Store,runner:Runner,oauth:OAuthProvider,config
   });
   app.post('/oauth/consent',owner.require,(req,res)=>{
     const body=z.object({request:z.string().regex(/^[a-f0-9]{64}$/),decision:z.enum(['allow','deny'])}).parse(req.body);
-    res.redirect(303,oauth.decide(body.request,body.decision==='allow').href);
+    const callback=oauth.decide(body.request,body.decision==='allow').href;
+    // A cross-origin redirect after a form POST can be blocked by form-action 'self'.
+    // Finish the POST here and navigate from a fresh document to the validated URI.
+    if (!req.get('Accept')?.includes('text/html')) {res.redirect(303,callback);return;}
+    const destination=escape(callback);
+    res.set('Referrer-Policy','no-referrer');
+    res.send(page(`<h1>Returning to the client</h1><p><a rel="noreferrer" href="${destination}">Continue to the client</a></p>`)
+      .replace('</head>',()=>`<meta http-equiv="refresh" content="0;url=${destination}"></head>`));
   });
   const authOptions={provider:oauth,issuerUrl:oauth.issuer,resourceServerUrl:oauth.resource,scopesSupported:[COMMAND_SCOPE],resourceName:'Perch VPS management'};
   app.get('/.well-known/oauth-authorization-server',(_req,res)=>res.json({...createOAuthMetadata(authOptions),authorization_response_iss_parameter_supported:true}));
@@ -72,6 +79,9 @@ export function application(store:Store,runner:Runner,oauth:OAuthProvider,config
   app.use((_req,res)=>res.status(404).send('Not found'));
   const errors:ErrorRequestHandler=(error:Error,_req,res,_next):void=>{
     if(res.headersSent)return;
+    if(_req.path==='/oauth/consent' && error instanceof Error && error.message==='Authorization request is no longer pending'){
+      res.status(409).send(page('<h1>This link has expired or was already used</h1><p>Return to your app to check the connection. If you are still signed out, start a new connection there.</p>'));return;
+    }
     const badRequest=error instanceof z.ZodError || error instanceof SyntaxError;
     console.error(JSON.stringify({event:'request_failed',type:error.name}));
     res.status(badRequest?400:409).send(badRequest?'Invalid request':'The action could not be completed. Refresh and check the request status.');
