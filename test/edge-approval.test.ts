@@ -41,3 +41,33 @@ test('partial, insecure or conflicting approval authority configuration fails cl
  assert.throws(()=>configuration({...base,EDGE_APPROVAL_ORIGIN:'https://approval.example.test',EDGE_REQUESTER_TOKEN:'x'.repeat(43),EDGE_DEFAULT_TARGET:'one',REMOTE_TARGETS_FILE:'/some/file'}));
  assert.equal(configuration(base).EDGE_APPROVAL_ORIGIN,'');
 });
+
+test('HTTP bridge advertises exact authority and does not permit local approval in independent mode',async()=>{
+ const {application}=await import('../src/http/app.js');
+ const {Store}=await import('../src/store.js');
+ const {Runner}=await import('../src/runner.js');
+ const {Vault}=await import('../src/auth/vault.js');
+ const {OAuthProvider}=await import('../src/auth/oauth.js');
+ const {mkdtempSync,rmSync}=await import('node:fs');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const dir=mkdtempSync(join(tmpdir(),'perch-edge-bridge-'));
+ const store=new Store(':memory:');
+ const url='http://127.0.0.1:18792',approval='https://approval.example.test';
+ const config=configuration({ADMIN_PASSWORD:'x'.repeat(32),DATA_DIR:dir,PUBLIC_URL:url,EDGE_APPROVAL_ORIGIN:approval,EDGE_REQUESTER_TOKEN:'x'.repeat(43),EDGE_DEFAULT_TARGET:'node-op'});
+ const oauth=new OAuthProvider(store,new URL(url),new Vault(join(dir,'oauth.key')));
+ const server=application(store,new Runner(store,1),oauth,config,'0.4.0','test').listen(18792,'127.0.0.1');
+ try{
+  await new Promise<void>((resolve,reject)=>{server.once('listening',resolve);server.once('error',reject);});
+  const res=await fetch(url+'/health');assert.equal(res.status,200);assert.deepEqual(await res.json(),{status:'ok',version:'0.4.0',commit:'test',approval_mode:'independent',approval_url:approval+'/owner'});
+  const unauth=await fetch(url+'/mcp',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});assert.equal(unauth.status,401);
+  store.registerClient('legacy','Legacy client','a-token');
+  const old=store.request('legacy','id -u','/tmp',10);
+  const form=await fetch(url+'/login');const csrf=(await form.text()).match(/name="csrf" value="([a-f0-9]+)"/)![1]!;
+  const login=await fetch(url+'/login',{method:'POST',headers:{Cookie:form.headers.get('set-cookie')!.split(';')[0]!},body:new URLSearchParams({password:'x'.repeat(32),csrf,next:'/approvals'}),redirect:'manual'});
+  assert.equal(login.status,303);
+  const cookie=login.headers.get('set-cookie')!.split(';')[0]!;
+  const owner=await fetch(url+'/approvals',{headers:{Cookie:cookie},redirect:'manual'});assert.equal(owner.status,303);assert.equal(owner.headers.get('location'),approval+'/owner');
+  assert.equal(store.get(old.id).status,'pending');
+ }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));store.db.close();rmSync(dir,{recursive:true,force:true});}
+});
