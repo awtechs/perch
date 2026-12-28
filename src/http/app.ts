@@ -69,7 +69,7 @@ export function application(
   owner.mount(app);
   app.get('/icon.svg', (_req, res) => res.type('image/svg+xml').send(icon));
   app.get('/', (_req, res) => res.redirect(303, '/approvals'));
-  app.get('/health', (_req, res) => res.json({ status: 'ok', version, commit }));
+  app.get('/health', (_req, res) => res.json({ status: 'ok', version, commit, approval_mode: edge ? 'independent' : 'local', approval_url: edge?.ownerURL ?? `${config.PUBLIC_URL}/approvals` }));
   app.get('/login', owner.loginPage);
   app.post('/login', owner.login);
   app.post('/logout', owner.require, owner.logout);
