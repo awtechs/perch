@@ -22,7 +22,7 @@ Exact command strings do not freeze script contents, executable binaries, files,
 
 The SQLite audit is an operational history, not an externally immutable log. Privileged users can modify it. Recorded commands and output may contain credentials if the user puts them there; Perch cannot promise to identify every secret in arbitrary shell output.
 
-This version has one owner, one local runner and no multi-tenant isolation. It has no external security audit or availability SLA. Root-owned deployment infrastructure and systemd configuration must be reviewed separately from application code.
+This version has one owner and no multi-tenant isolation. Optional [remote target mode](remote-operator.md) requires an independent approval broker and disables its local shell; remote approvals are one-time and root requests require fresh owner authentication. The broker itself remains trusted. It has no external security audit or availability SLA. Root-owned deployment infrastructure and systemd configuration must be reviewed separately from application code.
 
 ## Recovery
 

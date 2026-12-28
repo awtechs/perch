@@ -62,7 +62,7 @@ test('OAuth discovery, owner consent, PKCE, code replay, refresh rotation and au
     assert.equal((await exchange(verifier)).status,400);
     const mcp=new Client({name:'oauth-protocol-test',version:'1'});
     await mcp.connect(new StreamableHTTPClientTransport(new URL(url+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+tokens.access_token}}}));
-    const tools=await mcp.listTools();assert.equal(tools.tools.length,3);assert.equal(tools.tools[0].annotations?.destructiveHint,true);await mcp.close();
+    const tools=await mcp.listTools();assert.deepEqual(tools.tools.map(t=>t.name).sort(),['execute_approved_command','get_command_result','list_execution_targets','request_command']);assert.equal(tools.tools.find(t=>t.name==='request_command')?.annotations?.destructiveHint,true);await mcp.close();
     const refresh=(value:string):Promise<Response>=>post('/token',new URLSearchParams({client_id:client.client_id,grant_type:'refresh_token',refresh_token:value,resource:url+'/mcp'}));
     const rotated=await refresh(tokens.refresh_token);assert.equal(rotated.status,200);const newer=tokenSchema.parse(await rotated.json());assert.notEqual(newer.refresh_token,tokens.refresh_token);
     assert.equal((await refresh(tokens.refresh_token)).status,400);

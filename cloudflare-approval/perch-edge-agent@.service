@@ -1,0 +1,23 @@
+[Unit]
+Description=Perch independently approved execution agent (%i)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/perch-edge-agent/%i.json
+
+[Service]
+Type=simple
+User=%i
+Group=%i
+WorkingDirectory=/opt/perch-edge-agent
+ExecStart=/opt/perch-edge-agent/node /opt/perch-edge-agent/agent.mjs /etc/perch-edge-agent/%i.json
+StateDirectory=perch-edge-agent-%i
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=multi-user.target

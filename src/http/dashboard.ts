@@ -1,4 +1,5 @@
 import { Store, type Job } from '../store.js';
+import { password, factor } from '../auth/forms.js';
 import { escape, field, page } from './views.js';
 const time = (at: number) => new Date(at).toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
 function card(store: Store, j: Job, name: string, csrf: string) {
@@ -12,12 +13,12 @@ function card(store: Store, j: Job, name: string, csrf: string) {
   const actions =
     j.status === 'pending'
       ? `<p>Expires at ${time(j.created + 600000)}</p>
- <form method="post" action="/approvals/${j.id}">${field(csrf)}<div class="actions"><button name="decision" value="once">Approve once</button><button class="danger" name="decision" value="deny">Deny</button></div>
- <details><summary>Save a recurring approval</summary><p>This client can run the exact command in this directory for up to ${j.timeout}s without asking again. Files it calls may change.</p><button name="decision" value="always">Always allow this command</button></details></form>`
-      : '';
+ <form method="post" action="/approvals/${j.id}">${field(csrf)}${j.target_mode==='root'?'<p class="danger">Root access: this command can change the entire target server. Fresh owner authentication required.</p>'+password+factor:''}<div class="actions"><button name="decision" value="once">Approve once</button><button formnovalidate class="danger" name="decision" value="deny">Deny</button></div>
+ ${j.target_mode==='local'?`<details><summary>Save a recurring approval</summary><p>This client can run the exact command in this directory for up to ${j.timeout}s without asking again. Files it calls may change.</p><button name="decision" value="always">Always allow this command</button></details>`:''}</form>`
+      : j.status==='approved'?`<form method="post" action="/approvals/${j.id}">${field(csrf)}<button class="danger" name="decision" value="deny">Revoke unused approval</button></form>`:'';
   return `<article><div class="row"><strong>${escape(name)}</strong><span class="tag ${j.status}">${j.status}</span></div>
  <small>${time(j.created)}</small><pre class="cmd">${escape(j.command)}</pre>
- <small>Directory <code>${escape(j.cwd)}</code> · Timeout ${j.timeout}s${j.exit_code !== null ? ' · Exit ' + j.exit_code : ''}${j.approval_kind === 'rule' ? ' · Saved rule' : ''}</small>
+ <p>Target <code>${escape(j.target_id)}</code> · <strong>${escape(j.target_mode)}</strong> · ${escape(j.target_label)}</p><small>Directory <code>${escape(j.cwd)}</code> · Timeout ${j.timeout}s${j.exit_code !== null ? ' · Exit ' + j.exit_code : ''}${j.approval_kind === 'rule' ? ' · Saved rule' : ''}</small>
  ${j.status === 'pending' ? '<p>Client ID <code>' + escape(j.client_id) + '</code></p>' : ''}${actions}
  ${j.output ? `<details><summary>Output${j.output_truncated ? ' (truncated)' : ''}</summary><pre>${escape(j.output)}</pre></details>` : ''}
  <details><summary>Activity</summary><p>Client <code>${escape(j.client_id)}</code></p>${history}</details></article>`;

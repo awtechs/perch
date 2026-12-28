@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { Store } from './store.js';
+import { Targets, remoteDirectory } from './targets.js';
 
 export function directory(path: string): string {
   if (!path.startsWith('/') || path.includes('\0')) throw new Error('Working directory must be an absolute path');
@@ -13,7 +14,9 @@ export function directory(path: string): string {
 export class Runner {
   private readonly active = new Map<string, (reason:string) => void>();
   private stopping = false;
-  constructor(private readonly store: Store, private readonly concurrency = 4) {}
+  constructor(private readonly store: Store, private readonly concurrency = 4, private readonly targets = new Targets()) {}
+  executionTargets() { return this.targets.list(); }
+  prepareTarget(id:string, cwd:string) { const target=this.targets.get(id);return {target,cwd:target.mode==='local'?directory(cwd):remoteDirectory(cwd)}; }
   get available():boolean { return !this.stopping && this.active.size<this.concurrency; }
   cancelClient(client:string):void {
     for(const [id,cancel] of this.active)if(this.store.get(id).client_id===client)cancel('Client disabled by owner');
@@ -22,16 +25,20 @@ export class Runner {
     if (this.active.has(id)) return;
     if (this.stopping || this.active.size >= this.concurrency) throw new Error('Runner is busy; retry this request later');
     const job = this.store.get(id, client);
+    let program:{file:string;args:string[]};
     try {
-      if (directory(job.cwd) !== job.cwd) throw new Error('Working directory changed since approval');
+      const target=this.targets.get(job.target_id);
+      if (target.mode!==job.target_mode || target.fingerprint!==job.target_fingerprint || target.label!==job.target_label) throw new Error('Execution target changed since approval');
+      if (target.mode==='local' && directory(job.cwd) !== job.cwd) throw new Error('Working directory changed since approval');
+      program=target.mode==='local'?{file:'/bin/bash',args:['--noprofile','--norc','-c',job.command]}:this.targets.command(target,job.cwd,job.command,job.timeout);
     } catch (error) {
       if (job.status === 'approved') this.store.failBeforeSpawn(id, error instanceof Error ? error.message : 'Working directory is unavailable');
       throw error;
     }
     this.store.claim(id, client);
     let output = Buffer.alloc(0); let truncated = false; let timedOut = false; let interrupted = ''; let finished = false;
-    const child = spawn('/bin/bash', ['--noprofile', '--norc', '-c', job.command], {
-      cwd: job.cwd, detached: true,
+    const child = spawn(program.file, program.args, {
+      cwd: job.target_mode==='local'?job.cwd:'/', detached: true,
       env: { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', HOME: homedir(), LANG: 'C.UTF-8' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -45,11 +52,12 @@ export class Runner {
     };
     child.stdout.on('data', capture); child.stderr.on('data', capture);
     const progress = setInterval(() => this.store.progress(id, text(), child.pid ?? null, truncated), 250);
-    const timeout = setTimeout(() => { timedOut = true; kill(); }, job.timeout * 1000);
+    const timeout = setTimeout(() => { timedOut = true; kill(); }, (job.timeout+(job.target_mode==='local'?0:16)) * 1000);
     const finish = (code: number | null, error?: string): void => {
       if (finished) return; finished = true;
       clearInterval(progress); clearTimeout(timeout); kill();
-      const result = text() + (timedOut ? '\n[Timed out]' : '') + (interrupted ? `\n[Interrupted: ${interrupted}]` : '') + (error ? `\n${error}` : '');
+      const remoteWarning=job.target_mode!=='local'&&(timedOut||interrupted||code===255)?'\n[Remote termination not confirmed; verify target state before retrying]':'';
+      const result = text() + remoteWarning + (timedOut ? '\n[Timed out]' : '') + (interrupted ? `\n[Interrupted: ${interrupted}]` : '') + (error ? `\n${error}` : '');
       this.store.progress(id, result, null, truncated);
       this.store.finish(id, interrupted ? 'interrupted' : code === 0 && !timedOut && !error ? 'succeeded' : 'failed', result, code);
       this.active.delete(id);
