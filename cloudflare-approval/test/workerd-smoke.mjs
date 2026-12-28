@@ -11,7 +11,7 @@ const key=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true
 const privateKey=await crypto.subtle.exportKey('jwk',key.privateKey),publicKey=await crypto.subtle.exportKey('jwk',key.publicKey);
 const reqToken=randomBytes(32).toString('base64url'),agentToken=randomBytes(32).toString('base64url');
 const target={id:'test-op',node:'test-node',mode:'operator',uid:1000,label:'Test operator'},origin='https://approval.example.test';
-const mf=new Miniflare(convertV4MiniflareOptions({modulesRoot:join(workspace,'cloudflare-approval'),modules:['worker.mjs','protocol.mjs','access.mjs','factor.mjs'].map(f=>({type:'ESModule',path:join(workspace,'cloudflare-approval',f),contents:readFileSync(join(workspace,'cloudflare-approval',f),'utf8')})),compatibilityDate:'2026-12-17',d1Databases:{DB:'perch-test'},bindings:{
+const mf=new Miniflare(convertV4MiniflareOptions({modulesRoot:join(workspace,'cloudflare-approval'),modules:['worker.mjs','protocol.mjs','access.mjs','factor.mjs','csrf.mjs'].map(f=>({type:'ESModule',path:join(workspace,'cloudflare-approval',f),contents:readFileSync(join(workspace,'cloudflare-approval',f),'utf8')})),compatibilityDate:'2026-12-17',d1Databases:{DB:'perch-test'},bindings:{
  APPROVAL_ORIGIN:origin,TARGETS_JSON:JSON.stringify([target]),REQUESTER_TOKEN_HASH:await sha256(reqToken),AGENT_TOKEN_HASHES_JSON:JSON.stringify({[target.id]:await sha256(agentToken)}),SIGNING_PRIVATE_JWK:JSON.stringify(privateKey),
 }}));
 try{

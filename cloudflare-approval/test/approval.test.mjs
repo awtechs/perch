@@ -8,6 +8,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import {handle} from '../worker.mjs';
 import {b64,bytes,sha256,verifyTicket,signTicket} from '../protocol.mjs';
 import {executeTicket} from '../agent.mjs';
+import {ownerForms} from '../csrf.mjs';
 
 // D1's prepared/bound statement surface, backed by actual SQLite with the exact
 // production schema. No production Cloudflare, SSH, or root execution involved.
@@ -37,7 +38,7 @@ async function fixture(){
  const token=randomBytes(32).toString('base64url'),opToken=randomBytes(32).toString('base64url'),rootToken=randomBytes(32).toString('base64url');
  const operator={id:'node-op',node:'node-one',mode:'operator',uid:process.getuid()||1000,label:'Deployment on node one'};
  const root={id:'node-root',node:'node-one',mode:'root',uid:0,label:'Root on node one'};
- const env={DB:D1,APPROVAL_ORIGIN:origin,ACCESS_ISSUER:issuer,ACCESS_AUDIENCE:audience,OWNER_SUB:ownerSub,OWNER_EMAIL:ownerEmail,ROOT_TOTP_SECRET:rootSecret,
+ const env={DB:D1,APPROVAL_ORIGIN:origin,ACCESS_ISSUER:issuer,ACCESS_AUDIENCE:audience,OWNER_SUB:ownerSub,OWNER_EMAIL:ownerEmail,ROOT_TOTP_SECRET:rootSecret,MFA_ENCRYPTION_KEY:randomBytes(32).toString('base64url'),
   TARGETS_JSON:JSON.stringify([operator,root]),REQUESTER_TOKEN_HASH:await sha256(token),AGENT_TOKEN_HASHES_JSON:JSON.stringify({[operator.id]:await sha256(opToken),[root.id]:await sha256(rootToken)}),SIGNING_PRIVATE_JWK:JSON.stringify(privateKey)};
  let time=now;
  const deps={now:()=>time,fetch:async url=>{assert.equal(url,issuer+'/cdn-cgi/access/certs');return Response.json({keys:[jwk]});}};
@@ -46,21 +47,28 @@ async function fixture(){
   const signature=await crypto.subtle.sign('RSASSA-PKCS1-v1_5',access.privateKey,bytes(header+'.'+data));
   return header+'.'+data+'.'+b64(signature);
  }
- async function req(path,{auth,body,form,jwtToken,method=body||form?'POST':'GET',source=origin}={}){
+ async function req(path,{auth,body,form,jwtToken,method=body||form?'POST':'GET',source=origin,fetchSite}={}){
   const headers=new Headers();if(auth)headers.set('Authorization','Bearer '+auth);if(jwtToken)headers.set('Cf-Access-Jwt-Assertion',jwtToken);
-  if(form){headers.set('Origin',source);headers.set('Content-Type','application/x-www-form-urlencoded');}
+  if(form){if(source!==null)headers.set('Origin',source);if(fetchSite)headers.set('Sec-Fetch-Site',fetchSite);headers.set('Content-Type','application/x-www-form-urlencoded');}
   if(body)headers.set('Content-Type','application/json');
   return handle(new Request(origin+path,{method,headers,body:body?JSON.stringify(body):form?new URLSearchParams(form):undefined}),env,deps);
  }
  async function submit(target=operator,request_key='request-one',client='client-a',command='printf ok'){
   const res=await req('/api/requests',{auth:token,body:{target_id:target.id,client,request_key,command,cwd:realpathSync('/tmp'),timeout:10}});return [res.status,await res.json()];
  }
- async function decide(id,decision,code,extra={}){
-  return req('/owner/decide',{jwtToken:await jwt(),form:{id,decision,...(code?{otp:code}:{})},...extra});
+ async function formToken(path,id='',token,at=time){
+  const jwtToken=token??await jwt();
+  const forms=await ownerForms(new Request(origin+'/owner',{headers:{'Cf-Access-Jwt-Assertion':jwtToken}}),env,{sub:ownerSub},at);
+  return {jwtToken,csrf:await forms.issue(path,id)};
  }
+ async function formPost(path,values={},extra={}){
+  const {jwtToken,csrf}=await formToken(path,values.id??'');
+  return req(path,{jwtToken,form:{csrf,...values},...extra});
+ }
+ async function decide(id,decision,code,extra={}){return formPost('/owner/decide',{id,decision,...(code?{otp:code}:{})},extra);}
  const execute=(id,client='client-a')=>req('/api/requests/'+id+'/execute',{auth:token,body:{client}});
  const claim=(target,auth)=>req('/api/agents/'+target.id+'/claim',{auth,body:{}});
- return {db,env,operator,root,token,rootToken,opToken,publicKey,privateKey,req,jwt,submit,decide,execute,claim,setTime:t=>{time=t;}};
+ return {db,env,operator,root,token,rootToken,opToken,publicKey,privateKey,req,jwt,submit,decide,execute,claim,formToken,formPost,setTime:t=>{time=t;}};
 }
 
 test('independent authority: exact owner, separate agent tokens, explicit execution and one-time signed claim',async()=>{
@@ -140,7 +148,7 @@ test('verified operator ticket invokes actual harmless shell once, never escalat
 test('owner enrolls encrypted root factor in protected UI; no secret exchange, reset or OTP replay',async()=>{
  const f=await fixture();try{
   delete f.env.ROOT_TOTP_SECRET;f.env.MFA_ENCRYPTION_KEY=randomBytes(32).toString('base64url');
-  const form=async(path,values={})=>f.req(path,{jwtToken:await f.jwt(),form:values});
+  const form=async(path,values={})=>f.formPost(path,values);
   const start='/owner/factor/setup',confirm='/owner/factor/confirm';
   assert.equal((await form(start)).status,403);
   f.env.MFA_ENROLLMENT_ENABLED='true';
@@ -158,5 +166,38 @@ test('owner enrolls encrypted root factor in protected UI; no secret exchange, r
   f.setTime(now+30000);
   assert.equal((await f.decide(job.id,'approve',otp(now+30000,secret))).status,303);
   assert.equal((await (await f.req('/owner',{jwtToken:await f.jwt()})).text()).includes(secret),false);
+ }finally{f.db.close();}
+});
+
+test('Safari null or missing Origin uses owner-bound form proof, not a CSRF bypass',async()=>{
+ const f=await fixture();try{
+  delete f.env.ROOT_TOTP_SECRET;f.env.MFA_ENROLLMENT_ENABLED='true';
+  const token=await f.jwt();
+  const page=await f.req('/owner',{jwtToken:token});assert.equal(page.status,200);
+  const html=await page.text();
+  const csrf=html.match(/action="\/owner\/factor\/setup"><input type="hidden" name="csrf" value="([^"]+)"/)[1];
+  const setup='/owner/factor/setup', confirm='/owner/factor/confirm';
+  // An unauthenticated request, a foreign site or missing/forged token can't change state.
+  assert.equal((await f.req(setup,{form:{csrf},source:'null'})).status,403);
+  assert.equal((await f.req(setup,{jwtToken:token,form:{},source:'null'})).status,403);
+  assert.equal((await f.req(setup,{jwtToken:token,form:{csrf:csrf.slice(0,-2)+'zz'},source:null})).status,403);
+  assert.equal((await f.req(setup,{jwtToken:token,form:{csrf},source:'https://evil.example'})).status,403);
+  assert.equal((await f.req(setup,{jwtToken:token,form:{csrf},source:'null',fetchSite:'cross-site'})).status,403);
+  assert.equal((await f.req(confirm,{jwtToken:token,form:{csrf},source:'null'})).status,403);
+  assert.equal((await f.req(setup,{jwtToken:await f.jwt({iat:Math.floor(now/1000)-30}),form:{csrf},source:'null'})).status,403);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM owner_factor').get().n,0);
+  const response=await f.req(setup,{jwtToken:token,form:{csrf},source:'null',fetchSite:'same-origin'});
+  assert.equal(response.status,200);
+  const body=await response.text(),secret=body.match(/<pre>([A-Z2-7]{32})<\/pre>/)[1];
+  const confirmToken=body.match(/action="\/owner\/factor\/confirm"><input type="hidden" name="csrf" value="([^"]+)"/)[1];
+  assert.equal((await f.req(confirm,{jwtToken:token,form:{csrf:confirmToken,otp:otp(now,secret)},source:null})).status,303);
+  assert.equal(f.db.prepare('SELECT state FROM owner_factor').get().state,'active');
+  const [,a]=await f.submit(f.operator,'csrf-a'),[,b]=await f.submit(f.operator,'csrf-b');
+  const {jwtToken,csrf:bound}=await f.formToken('/owner/decide',a.id);
+  assert.equal((await f.req('/owner/decide',{jwtToken,form:{id:b.id,decision:'approve',csrf:bound},source:'null'})).status,403);
+  assert.equal((await f.req('/owner/decide',{jwtToken,form:{id:a.id,decision:'approve'},source:origin})).status,403);
+  assert.equal((await f.req('/owner/decide',{jwtToken,form:{id:a.id,decision:'approve',csrf:bound},source:'null'})).status,303);
+  f.setTime(now+610000);
+  assert.equal((await f.req('/owner/decide',{jwtToken:await f.jwt(),form:{id:b.id,decision:'approve',csrf:bound},source:'null'})).status,403);
  }finally{f.db.close();}
 });

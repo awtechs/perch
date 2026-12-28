@@ -1,6 +1,7 @@
 import {safeId,jobId,validCwd,validCommand,validTarget,signTicket,bytes} from './protocol.mjs';
 import {ownerIdentity,verifyBearer} from './access.mjs';
 import {factorStatus,beginFactor,allowRootAttempt,confirmFactor,verifyRootFactor} from './factor.mjs';
+import {ownerForms} from './csrf.mjs';
 const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
 const escape=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const html=(body,status=200)=>new Response('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Perch approvals</title><style>body{font:16px system-ui;max-width:760px;margin:auto;padding:24px;background:#eef2f6;color:#142333}article{background:white;padding:20px;border-radius:16px;margin:16px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#102233;color:white;padding:16px;border-radius:10px}button,input{font:inherit;padding:12px;margin:5px}button{cursor:pointer}h1{letter-spacing:-.05em}</style>'+body+'</html>',{status,headers:{'Content-Type':'text/html;charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}});
@@ -101,36 +102,39 @@ async function api(request,env,url,now){
 }
 async function owner(request,env,url,now,deps){
   let identity;try{identity=await ownerIdentity(request,env,deps.fetch,now);}catch{return html('<h1>Owner authentication required</h1>',403);}
+  const csrf=await ownerForms(request,env,identity,now);
+  const hidden=async(path,id='')=>'<input type="hidden" name="csrf" value="'+escape(await csrf.issue(path,id))+'">';
+  const invalidForm=()=>html('<h1>Invalid or expired approval form</h1><p><a href="/owner">Return to approvals and try again.</a></p>',403);
   if(request.method==='GET'&&url.pathname==='/owner'){
     await expire(env,now);
     const rows=await query(env,"SELECT * FROM approvals ORDER BY CASE state WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, created_at DESC LIMIT 100").all();
-    const cards=rows.results.map(r=>{const t=rowTarget(r);return '<article><strong>'+escape(t.label)+' · '+escape(t.mode)+' · '+escape(r.state)+'</strong><p>Node '+escape(t.node)+' · UID '+t.uid+' · Client '+escape(r.client)+'</p><pre>'+escape(r.command)+'</pre><p>Directory: '+escape(r.cwd)+' · '+r.timeout+'s</p>'+
-      (r.state==='pending'||r.state==='approved'||r.state==='ready'?'<form action="/owner/decide" method="post"><input type="hidden" name="id" value="'+escape(r.id)+'">'+
+    const cards=(await Promise.all(rows.results.map(async r=>{const t=rowTarget(r);return '<article><strong>'+escape(t.label)+' · '+escape(t.mode)+' · '+escape(r.state)+'</strong><p>Node '+escape(t.node)+' · UID '+t.uid+' · Client '+escape(r.client)+'</p><pre>'+escape(r.command)+'</pre><p>Directory: '+escape(r.cwd)+' · '+r.timeout+'s</p>'+
+      (r.state==='pending'||r.state==='approved'||r.state==='ready'?'<form action="/owner/decide" method="post"><input type="hidden" name="id" value="'+escape(r.id)+'">'+await hidden('/owner/decide',r.id)+
       (r.state==='pending'?(t.mode==='root'?'<p>Root access requires a fresh authenticator code.</p><input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>':'')+'<button name="decision" value="approve">Approve once</button>':'')+
-      '<button formnovalidate name="decision" value="deny">Deny / revoke</button></form>':'')+(r.output?'<details><summary>Output</summary><pre>'+escape(r.output)+'</pre></details>':'')+'</article>';}).join('');
+      '<button formnovalidate name="decision" value="deny">Deny / revoke</button></form>':'')+(r.output?'<details><summary>Output</summary><pre>'+escape(r.output)+'</pre></details>':'')+'</article>';}))).join('');
     const status=await factorStatus(env,identity.sub,now);
     const security='<article><h2>Root authenticator</h2><p>Status: '+escape(status)+'</p>'+
-      (status==='unconfigured'&&env.MFA_ENROLLMENT_ENABLED==='true'?'<form method="post" action="/owner/factor/setup"><button>Set up authenticator</button></form>':
-      status==='pending'?'<form method="post" action="/owner/factor/confirm"><label>Authenticator code <input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required></label><button>Confirm enrollment</button></form>':'')+'</article>';
+      (status==='unconfigured'&&env.MFA_ENROLLMENT_ENABLED==='true'?'<form method="post" action="/owner/factor/setup">'+await hidden('/owner/factor/setup')+'<button>Set up authenticator</button></form>':
+      status==='pending'?'<form method="post" action="/owner/factor/confirm">'+await hidden('/owner/factor/confirm')+'<label>Authenticator code <input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required></label><button>Confirm enrollment</button></form>':'')+'</article>';
     return html('<h1>Perch approvals</h1><p>Independent approval authority · '+escape(identity.email)+'</p>'+security+cards);
   }
   if(request.method==='POST'&&['/owner/factor/setup','/owner/factor/confirm'].includes(url.pathname)){
-    if(request.headers.get('Origin')!==env.APPROVAL_ORIGIN||request.headers.get('Sec-Fetch-Site')==='cross-site')return html('<h1>Invalid approval origin</h1>',403);
+    const form=new URLSearchParams(await limitedBody(request,4096));
+    if(!await csrf.verify(url.pathname,'',form.get('csrf')))return invalidForm();
     if(env.MFA_ENROLLMENT_ENABLED!=='true')return html('<h1>Enrollment unavailable</h1>',403);
     if(url.pathname==='/owner/factor/setup'){
       try{
         const secret=await beginFactor(env,identity.sub,now);
-        return html('<h1>Set up root authenticator</h1><p>In your authenticator, add a time-based account named Perch Root and enter this key. This is displayed once. Do not share it.</p><pre>'+escape(secret)+'</pre><form method="post" action="/owner/factor/confirm"><label>Authenticator code <input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required></label><button>Confirm enrollment</button></form>');
+        return html('<h1>Set up root authenticator</h1><p>In your authenticator, add a time-based account named Perch Root and enter this key. This is displayed once. Do not share it.</p><pre>'+escape(secret)+'</pre><form method="post" action="/owner/factor/confirm">'+await hidden('/owner/factor/confirm')+'<label>Authenticator code <input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required></label><button>Confirm enrollment</button></form>');
       }catch{return html('<h1>Enrollment unavailable</h1><p>Wait until any pending enrollment expires or contact the account owner.</p>',409);}
     }
     if(!await allowRootAttempt(env,now))return html('<h1>Root approval rate limit</h1>',429);
-    const form=new URLSearchParams(await limitedBody(request,4096));
     return await confirmFactor(env,identity.sub,form.get('otp'),now)?new Response(null,{status:303,headers:{Location:'/owner'}}):html('<h1>Invalid or expired authenticator enrollment</h1>',403);
   }
   if(request.method==='POST'&&url.pathname==='/owner/decide'){
-    if(request.headers.get('Origin')!==env.APPROVAL_ORIGIN||request.headers.get('Sec-Fetch-Site')==='cross-site')return html('<h1>Invalid approval origin</h1>',403);
     const form=new URLSearchParams(await limitedBody(request,4096)),id=form.get('id'),decision=form.get('decision');
     if(!jobId(id)||!['approve','deny'].includes(decision))return html('<h1>Invalid request</h1>',400);
+    if(!await csrf.verify('/owner/decide',id,form.get('csrf')))return invalidForm();
     const row=await query(env,'SELECT * FROM approvals WHERE id=?',id).first();
     if(!row||row.expires_at<=now||!['pending','approved','ready'].includes(row.state))return html('<h1>Request unavailable</h1>',409);
     if(decision==='deny'){

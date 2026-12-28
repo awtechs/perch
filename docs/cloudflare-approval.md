@@ -26,6 +26,10 @@ service prevents an agent token from minting new valid approval tickets.
 - Root approvals additionally require a fresh authenticator code from a
   separate secret enrolled directly by the owner. D1 atomically records the
   used timestep and rate-limits attempts. Approvals are never recurring.
+- Owner POST forms use a HMAC CSRF token bound to the verified Access session,
+  exact action and request ID, expiring after ten minutes. Explicit foreign
+  origins and cross-site fetches fail; null or absent Origin on iOS/WebViews
+  requires the same valid CSRF proof, never an origin-check bypass.
 - A requesting client must explicitly request execution after owner approval.
   A target agent pulls a signed, short-lived, exact execution ticket. The D1
   claim consumes the request atomically; a lost response is not reissued.
