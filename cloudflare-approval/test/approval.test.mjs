@@ -14,7 +14,7 @@ import {ownerForms} from '../csrf.mjs';
 // production schema. No production Cloudflare, SSH, or root execution involved.
 function dbFixture(){
  const db=new DatabaseSync(':memory:');db.exec(readFileSync(new URL('../schema.sql',import.meta.url),'utf8'));
- const D1={prepare(sql){return {bind(...args){const statement=db.prepare(sql);return {
+ const D1={async batch(statements){db.exec('BEGIN IMMEDIATE');try{const result=[];for(const statement of statements)result.push(await statement.all());db.exec('COMMIT');return result;}catch(err){db.exec('ROLLBACK');throw err;}},prepare(sql){return {bind(...args){const statement=db.prepare(sql);return {
   async first(){return statement.get(...args)??null;},async all(){return {results:statement.all(...args)};},async run(){return statement.run(...args);}
  };}};}};
  return {db,D1};
@@ -199,5 +199,76 @@ test('Safari null or missing Origin uses owner-bound form proof, not a CSRF bypa
   assert.equal((await f.req('/owner/decide',{jwtToken,form:{id:a.id,decision:'approve',csrf:bound},source:'null'})).status,303);
   f.setTime(now+610000);
   assert.equal((await f.req('/owner/decide',{jwtToken:await f.jwt(),form:{id:b.id,decision:'approve',csrf:bound},source:'null'})).status,403);
+ }finally{f.db.close();}
+});
+
+test('trusted operator session is owner-selected, exact client/target, revocable and still explicitly dispatched',async()=>{
+ const f=await fixture();try{
+  const [,a]=await f.submit(f.operator,'trust-anchor'),[,old]=await f.submit(f.operator,'old-pending');
+  const grant=(id,minutes,extra={})=>f.formPost('/owner/decide',{id,decision:'trust',minutes:String(minutes)},extra);
+  assert.equal((await grant(a.id,0)).status,400);
+  assert.equal((await grant(a.id,10081)).status,400);
+  assert.equal((await grant(a.id,60,{source:'https://evil.example'})).status,403);
+  assert.equal((await grant(a.id,60)).status,303);
+  assert.equal((await grant(a.id,60)).status,409);
+  const trust=f.db.prepare('SELECT * FROM trusted_sessions').get();assert.equal(trust.expires_at,now+3600000);assert.equal(trust.client,'client-a');assert.equal(trust.target_id,f.operator.id);
+  assert.equal(f.db.prepare('SELECT state FROM approvals WHERE id=?').get(a.id).state,'approved');
+  assert.equal(f.db.prepare('SELECT state FROM approvals WHERE id=?').get(old.id).state,'pending');
+  const [,b]=await f.submit(f.operator,'trusted-next');assert.equal(b.status,'approved');
+  assert.equal((await f.submit(f.operator,'trusted-next'))[1].id,b.id);
+  assert.equal((await f.submit(f.operator,'trusted-next','client-a','printf changed'))[0],409);
+  assert.equal((await f.submit(f.operator,'other-client','client-b'))[1].status,'pending');
+  assert.equal((await f.submit(f.root,'root-is-not-trusted'))[1].status,'pending');
+  assert.equal((await (await f.claim(f.operator,f.opToken)).json()).ticket,null);
+  assert.equal((await (await f.execute(b.id)).json()).status,'ready');
+  const page=await (await f.req('/owner',{jwtToken:await f.jwt()})).text();assert.match(page,/Revoke trust now/);assert.match(page,/trusted session/);
+  const rev=(id,extra={})=>f.formPost('/owner/trust/revoke',{id},extra);
+  assert.equal((await rev(trust.id,{source:'https://evil.example'})).status,403);
+  assert.equal((await rev(trust.id)).status,303);
+  assert.equal((await rev(trust.id)).status,409);
+  assert.equal((await (await f.claim(f.operator,f.opToken)).json()).ticket,null);
+  assert.equal((await (await f.execute(b.id)).json()).status,'denied');
+  assert.equal((await f.submit(f.operator,'after-revoke'))[1].status,'pending');
+ }finally{f.db.close();}
+});
+
+test('root trust needs genuine one-time MFA, cannot reuse code cross-mode and expires before a new claim',async()=>{
+ const f=await fixture();try{
+  const [,a]=await f.submit(f.root,'root-anchor'),[,b]=await f.submit(f.root,'root-manual'),[,c]=await f.submit(f.root,'root-other-client','client-b');
+  const grant=(id,minutes,code)=>f.formPost('/owner/decide',{id,decision:'trust',minutes:String(minutes),...(code?{otp:code}:{})});
+  assert.equal((await grant(a.id,1441,otp(now))).status,400);
+  assert.equal((await grant(a.id,1)).status,403);
+  assert.equal((await grant(a.id,1,otp(now))).status,303);
+  assert.equal((await f.decide(b.id,'approve',otp(now))).status,409);
+  assert.equal((await grant(c.id,1,otp(now))).status,409);
+  const [,trusted]=await f.submit(f.root,'root-auto');assert.equal(trusted.status,'approved');
+  assert.equal((await f.submit(f.operator,'operator-separate'))[1].status,'pending');
+  assert.equal((await (await f.execute(trusted.id)).json()).status,'ready');
+  f.setTime(now+59000);
+  const ticket=(await (await f.claim(f.root,f.rootToken)).json()).ticket;
+  assert.ok(ticket);const validated=await verifyTicket(ticket,f.publicKey,f.root,now+59000);assert.equal(validated.expiresAt,now+60000);
+  const [,last]=await f.submit(f.root,'late');assert.equal(last.status,'approved');await f.execute(last.id);
+  f.setTime(now+60000);
+  assert.equal((await (await f.claim(f.root,f.rootToken)).json()).ticket,null);
+  assert.equal((await f.submit(f.root,'after-expiry'))[1].status,'pending');
+  await assert.rejects(verifyTicket(ticket,f.publicKey,f.root,now+60000),/expired/);
+ }finally{f.db.close();}
+});
+
+test('manual root OTP cannot grant a session, client revocation kills trust and target reconfiguration cannot inherit it',async()=>{
+ const f=await fixture();try{
+  const [,a]=await f.submit(f.root,'manual'),[,b]=await f.submit(f.root,'grant');
+  assert.equal((await f.decide(a.id,'approve',otp(now))).status,303);
+  assert.equal((await f.formPost('/owner/decide',{id:b.id,decision:'trust',minutes:'60',otp:otp(now)})).status,409);
+  f.setTime(now+30000);
+  assert.equal((await f.formPost('/owner/decide',{id:b.id,decision:'trust',minutes:'60',otp:otp(now+30000)})).status,303);
+  const newRoot={...f.root,label:'New target identity'};f.env.TARGETS_JSON=JSON.stringify([f.operator,newRoot]);
+  assert.equal((await f.submit(newRoot,'target-changed'))[1].status,'pending');
+  f.env.TARGETS_JSON=JSON.stringify([f.operator,f.root]);
+  const [,c]=await f.submit(f.root,'before-client-revocation');assert.equal(c.status,'approved');await f.execute(c.id);
+  assert.equal((await f.req('/api/clients/revoke',{auth:f.token,body:{client:'client-a'}})).status,200);
+  assert.equal((await (await f.claim(f.root,f.rootToken)).json()).ticket,null);
+  assert.equal((await f.submit(f.root,'revoked-client'))[0],403);
+  assert.ok(f.db.prepare('SELECT revoked_at FROM trusted_sessions').get().revoked_at);
  }finally{f.db.close();}
 });

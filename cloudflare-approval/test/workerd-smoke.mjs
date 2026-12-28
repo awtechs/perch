@@ -33,5 +33,17 @@ try{
  const tickets=(await Promise.all(claims.map(r=>r.json()))).map(r=>r.ticket).filter(Boolean);
  assert.equal(tickets.length,1);assert.equal((await verifyTicket(tickets[0],publicKey,target)).id,job.id);
  assert.equal((await req('/api/agents/test-op/result',agentToken,{id:job.id,status:'succeeded',exit_code:0,output:'proof'})).status,200);
+ // Check actual D1 session association, transactional writes, exact binding,
+ // and live claim after revoke (fixture-only session creation).
+ const anchor=await (await req('/api/requests',reqToken,{target_id:target.id,client:'test-client',request_key:'trust-anchor',command:'printf trusted',cwd:'/tmp',timeout:10})).json();
+ const grant=crypto.randomUUID(),now=Date.now(),ends=now+60000,jsonTarget=JSON.stringify(target);
+ const batch=await db.batch([db.prepare("INSERT INTO trusted_sessions(id,grant_request_id,client,target_id,target_json,owner_sub,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?) RETURNING id").bind(grant,anchor.id,'test-client',target.id,jsonTarget,'fixture-owner',now,ends),db.prepare("UPDATE approvals SET state='approved',approved_at=?,owner_sub='fixture-owner',trust_session_id=?,expires_at=MIN(expires_at,?) WHERE id=? RETURNING id").bind(now,grant,ends,anchor.id)]);
+ assert.equal(batch[0].results.length,1);assert.equal(batch[1].results.length,1);
+ const next=await (await req('/api/requests',reqToken,{target_id:target.id,client:'test-client',request_key:'trusted-next',command:'printf next',cwd:'/tmp',timeout:10})).json();assert.equal(next.status,'approved');assert.equal(next.expires_at,ends);
+ const other=await (await req('/api/requests',reqToken,{target_id:target.id,client:'other-client',request_key:'trusted-next',command:'printf next',cwd:'/tmp',timeout:10})).json();assert.equal(other.status,'pending');
+ assert.equal((await (await req('/api/requests/'+next.id+'/execute',reqToken,{client:'test-client'})).json()).status,'ready');
+ await db.prepare('UPDATE trusted_sessions SET revoked_at=? WHERE id=?').bind(Date.now(),grant).run();
+ assert.equal((await (await req('/api/agents/test-op/claim',agentToken,{})).json()).ticket,null);
+ assert.equal((await (await req('/api/requests/'+next.id+'?client=test-client',reqToken)).json()).status,'denied');
  console.log('Cloudflare workerd + actual local D1: unapproved denial, pairwise role isolation, atomic claim, signed ticket, and result passed');
 }finally{await mf.dispose();}

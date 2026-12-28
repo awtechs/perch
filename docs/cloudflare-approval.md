@@ -25,7 +25,17 @@ service prevents an agent token from minting new valid approval tickets.
   inferred from an unverified header or service token.
 - Root approvals additionally require a fresh authenticator code from a
   separate secret enrolled directly by the owner. D1 atomically records the
-  used timestep and rate-limits attempts. Approvals are never recurring.
+  used timestep and rate-limits attempts. By default approval is per command.
+  An authenticated owner may instead explicitly grant one exact OAuth client
+  and one exact execution target a bounded trusted session (1–1440 minutes
+  for root; 1–10080 minutes for operator). Root requires a fresh single-use
+  authenticator code at grant time, shared with one-time root approvals.
+  Newly submitted commands for that client/target are approved automatically
+  until expiry; unrelated pending commands are not silently approved. Commands
+  still require explicit requester dispatch and a fresh one-use signed ticket.
+  The owner may revoke a grant at once; unclaimed jobs become denied and
+  cannot execute. A ticket already claimed or a command already running cannot
+  be recalled. Root means unrestricted target-host control for that period.
 - Owner POST forms use a HMAC CSRF token bound to the verified Access session,
   exact action and request ID, expiring after ten minutes. Explicit foreign
   origins and cross-site fetches fail; null or absent Origin on iOS/WebViews
@@ -87,6 +97,19 @@ service prevents an agent token from minting new valid approval tickets.
    Older client plugins need refresh to expose optional target_id and target
    list. On authority failure, do not fall back to privileged local runs.
    Revoke unused remote approvals before returning to the scoped Perch service.
+
+## Upgrading a deployed independent authority
+
+Before deploying this Worker to an existing pre-session database, apply
+`cloudflare-approval/migrations/002_trusted_sessions.sql` once. Verify the
+new table, association column, and lookup index before release. No grant is
+seeded automatically. Existing manual approvals and factor enrollment remain
+valid. Do not roll back to a Worker that does not enforce session revocation
+while session-derived jobs are approved or queued: first revoke all sessions
+and deny their unclaimed jobs with the new version, verify zero outstanding,
+and retain the additive schema and past root proof history. A root proof used
+for a session must not become replayable on rollback; wait until all used TOTP
+steps are outside the accepted interval before downgrading.
 
 ## Costs and operational limits
 
