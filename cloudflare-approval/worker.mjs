@@ -1,0 +1,149 @@
+import {safeId,jobId,validCwd,validCommand,validTarget,signTicket,bytes} from './protocol.mjs';
+import {ownerIdentity,verifyBearer,rootStep} from './access.mjs';
+const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
+const escape=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const html=(body,status=200)=>new Response('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Perch approvals</title><style>body{font:16px system-ui;max-width:760px;margin:auto;padding:24px;background:#eef2f6;color:#142333}article{background:white;padding:20px;border-radius:16px;margin:16px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#102233;color:white;padding:16px;border-radius:10px}button,input{font:inherit;padding:12px;margin:5px}button{cursor:pointer}h1{letter-spacing:-.05em}</style>'+body+'</html>',{status,headers:{'Content-Type':'text/html;charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}});
+function targets(env){
+  const items=JSON.parse(env.TARGETS_JSON);
+  if(!Array.isArray(items)||items.length<1||items.length>32||items.some(t=>!validTarget(t))||new Set(items.map(t=>t.id)).size!==items.length)throw new Error('Targets invalid');
+  return items.map(({id,node,mode,uid,label})=>({id,node,mode,uid,label}));
+}
+const targetFor=(env,id)=>targets(env).find(t=>t.id===id);
+function sameTarget(a,b){return JSON.stringify(a)===JSON.stringify(b);}
+const rowTarget=row=>JSON.parse(row.target_json);
+const query=(env,sql,...args)=>env.DB.prepare(sql).bind(...args);
+async function limitedBody(request,max=100000){
+  const claimed=Number(request.headers.get('Content-Length')??0);
+  if(claimed>max)throw new Error('Request too large');
+  const reader=request.body?.getReader();if(!reader)throw new Error('Body required');
+  let size=0;const decoder=new TextDecoder('utf-8',{fatal:true});let text='';
+  try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>max){await reader.cancel();throw new Error('Request too large');}text+=decoder.decode(value,{stream:true});}return text+decoder.decode();}
+  finally{reader.releaseLock();}
+}
+const readJSON=async request=>JSON.parse(await limitedBody(request));
+const publicRow=row=>({id:row.id,status:row.state,target:rowTarget(row),created_at:row.created_at,expires_at:row.expires_at,output:row.output,exit_code:row.exit_code});
+async function expire(env,now){await query(env,"UPDATE approvals SET state='expired' WHERE state IN ('pending','approved','ready') AND expires_at<=?",now).run();}
+async function agentTarget(request,env,id){
+  const target=targetFor(env,id);if(!target)return null;
+  const hashes=JSON.parse(env.AGENT_TOKEN_HASHES_JSON);
+  return await verifyBearer(request,hashes[id])?target:null;
+}
+async function api(request,env,url,now){
+  if(url.pathname==='/api/targets'&&request.method==='GET'){
+    if(!await verifyBearer(request,env.REQUESTER_TOKEN_HASH))return json({error:'Unauthorised'},401);
+    return json({targets:targets(env)});
+  }
+  if(url.pathname==='/api/requests'&&request.method==='POST'){
+    if(!await verifyBearer(request,env.REQUESTER_TOKEN_HASH))return json({error:'Unauthorised'},401);
+    const p=await readJSON(request),target=targetFor(env,p.target_id);
+    if(!target||!safeId(p.client)||!safeId(p.request_key)||!validCommand(p.command)||!validCwd(p.cwd)||!Number.isInteger(p.timeout)||p.timeout<1||p.timeout>300)return json({error:'Invalid request'},400);
+    await expire(env,now);
+    if(await query(env,'SELECT 1 FROM revoked_clients WHERE client=?',p.client).first())return json({error:'Client revoked'},403);
+    const id=crypto.randomUUID();
+    const row=await query(env,`INSERT INTO approvals(id,client,request_key,target_id,target_json,command,cwd,timeout,state,created_at,expires_at)
+      SELECT ?,?,?,?,?,?,?,?,'pending',?,? WHERE (SELECT COUNT(*) FROM approvals WHERE state IN ('pending','approved','ready'))<100 AND NOT EXISTS(SELECT 1 FROM revoked_clients WHERE client=?)
+      ON CONFLICT(client,request_key) DO NOTHING RETURNING *`,id,p.client,p.request_key,target.id,JSON.stringify(target),p.command,p.cwd,p.timeout,now,now+600000,p.client).first();
+    const existing=row??await query(env,'SELECT * FROM approvals WHERE client=? AND request_key=?',p.client,p.request_key).first();
+    if(!existing)return json({error:'Queue full'},429);
+    if(!sameTarget(target,rowTarget(existing))||existing.command!==p.command||existing.cwd!==p.cwd||existing.timeout!==p.timeout)return json({error:'Idempotency conflict'},409);
+    return json({...publicRow(existing),approval_url:env.APPROVAL_ORIGIN+'/owner'},row?201:200);
+  }
+  const status=url.pathname.match(/^\/api\/requests\/([0-9a-f-]+)$/);
+  if(status&&request.method==='GET'){
+    if(!await verifyBearer(request,env.REQUESTER_TOKEN_HASH))return json({error:'Unauthorised'},401);
+    if(!jobId(status[1])||!safeId(url.searchParams.get('client')))return json({error:'Invalid request'},400);
+    await expire(env,now);
+    const row=await query(env,'SELECT * FROM approvals WHERE id=? AND client=?',status[1],url.searchParams.get('client')).first();
+    return row?json(publicRow(row)):json({error:'Not found'},404);
+  }
+  const execute=url.pathname.match(/^\/api\/requests\/([0-9a-f-]+)\/execute$/);
+  if(execute&&request.method==='POST'){
+    if(!await verifyBearer(request,env.REQUESTER_TOKEN_HASH))return json({error:'Unauthorised'},401);
+    const p=await readJSON(request);
+    if(!jobId(execute[1])||!safeId(p.client))return json({error:'Invalid request'},400);
+    await expire(env,now);
+    if(await query(env,'SELECT 1 FROM revoked_clients WHERE client=?',p.client).first())return json({error:'Client revoked'},403);
+    const updated=await query(env,"UPDATE approvals SET state='ready' WHERE id=? AND client=? AND state='approved' AND expires_at>? AND NOT EXISTS(SELECT 1 FROM revoked_clients WHERE client=approvals.client) RETURNING *",execute[1],p.client,now).first();
+    const row=updated??await query(env,'SELECT * FROM approvals WHERE id=? AND client=?',execute[1],p.client).first();
+    return row?json(publicRow(row)):json({error:'Not found'},404);
+  }
+  if(url.pathname==='/api/clients/revoke'&&request.method==='POST'){
+    if(!await verifyBearer(request,env.REQUESTER_TOKEN_HASH))return json({error:'Unauthorised'},401);
+    const p=await readJSON(request);
+    if(!safeId(p.client))return json({error:'Invalid client'},400);
+    await query(env,'INSERT INTO revoked_clients(client,revoked_at) VALUES (?,?) ON CONFLICT(client) DO NOTHING',p.client,now).run();
+    await query(env,"UPDATE approvals SET state='denied' WHERE client=? AND state IN ('pending','approved','ready')",p.client).run();
+    return json({ok:true});
+  }
+  const claim=url.pathname.match(/^\/api\/agents\/([a-zA-Z0-9_-]+)\/claim$/);
+  if(claim&&request.method==='POST'){
+    const target=await agentTarget(request,env,claim[1]);if(!target)return json({error:'Unauthorised'},401);
+    await expire(env,now);
+    // One durable conditional state transition, no re-issuing a consumed command.
+    const row=await query(env,`UPDATE approvals SET state='claimed',claimed_at=? WHERE id=(SELECT id FROM approvals
+      WHERE state='ready' AND target_id=? AND target_json=? AND expires_at>? AND NOT EXISTS(SELECT 1 FROM revoked_clients WHERE client=approvals.client) ORDER BY approved_at,id LIMIT 1)
+      AND state='ready' AND expires_at>? RETURNING *`,now,target.id,JSON.stringify(target),now,now).first();
+    if(!row)return json({ticket:null});
+    const envelope=await signTicket({version:1,id:row.id,client:row.client,target,command:row.command,cwd:row.cwd,timeout:row.timeout,
+      approvedAt:row.approved_at,claimedAt:now,expiresAt:Math.min(row.expires_at,now+60000)},JSON.parse(env.SIGNING_PRIVATE_JWK));
+    return json({ticket:envelope});
+  }
+  const result=url.pathname.match(/^\/api\/agents\/([a-zA-Z0-9_-]+)\/result$/);
+  if(result&&request.method==='POST'){
+    const target=await agentTarget(request,env,result[1]);if(!target)return json({error:'Unauthorised'},401);
+    const p=await readJSON(request);
+    if(!jobId(p.id)||!['succeeded','failed'].includes(p.status)||!(p.exit_code===null||Number.isInteger(p.exit_code)&&p.exit_code>=0&&p.exit_code<=255)||typeof p.output!=='string'||bytes(p.output).length>65536||p.status==='succeeded'&&p.exit_code!==0)return json({error:'Invalid result'},400);
+    const row=await query(env,"UPDATE approvals SET state=?,completed_at=?,exit_code=?,output=? WHERE id=? AND target_id=? AND target_json=? AND state='claimed' RETURNING id",p.status,now,p.exit_code,p.output,p.id,target.id,JSON.stringify(target)).first();
+    return row?json({ok:true}):json({error:'Claim not found'},409);
+  }
+  return json({error:'Not found'},404);
+}
+async function owner(request,env,url,now,deps){
+  let identity;try{identity=await ownerIdentity(request,env,deps.fetch,now);}catch{return html('<h1>Owner authentication required</h1>',403);}
+  if(request.method==='GET'&&url.pathname==='/owner'){
+    await expire(env,now);
+    const rows=await query(env,"SELECT * FROM approvals ORDER BY CASE state WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, created_at DESC LIMIT 100").all();
+    const cards=rows.results.map(r=>{const t=rowTarget(r);return '<article><strong>'+escape(t.label)+' · '+escape(t.mode)+' · '+escape(r.state)+'</strong><p>Node '+escape(t.node)+' · UID '+t.uid+' · Client '+escape(r.client)+'</p><pre>'+escape(r.command)+'</pre><p>Directory: '+escape(r.cwd)+' · '+r.timeout+'s</p>'+
+      (r.state==='pending'||r.state==='approved'||r.state==='ready'?'<form action="/owner/decide" method="post"><input type="hidden" name="id" value="'+escape(r.id)+'">'+
+      (r.state==='pending'?(t.mode==='root'?'<p>Root access requires a fresh authenticator code.</p><input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>':'')+'<button name="decision" value="approve">Approve once</button>':'')+
+      '<button formnovalidate name="decision" value="deny">Deny / revoke</button></form>':'')+(r.output?'<details><summary>Output</summary><pre>'+escape(r.output)+'</pre></details>':'')+'</article>';}).join('');
+    return html('<h1>Perch approvals</h1><p>Independent approval authority · '+escape(identity.email)+'</p>'+cards);
+  }
+  if(request.method==='POST'&&url.pathname==='/owner/decide'){
+    if(request.headers.get('Origin')!==env.APPROVAL_ORIGIN||request.headers.get('Sec-Fetch-Site')==='cross-site')return html('<h1>Invalid approval origin</h1>',403);
+    const form=new URLSearchParams(await limitedBody(request,4096)),id=form.get('id'),decision=form.get('decision');
+    if(!jobId(id)||!['approve','deny'].includes(decision))return html('<h1>Invalid request</h1>',400);
+    const row=await query(env,'SELECT * FROM approvals WHERE id=?',id).first();
+    if(!row||row.expires_at<=now||!['pending','approved','ready'].includes(row.state))return html('<h1>Request unavailable</h1>',409);
+    if(decision==='deny'){
+      const updated=await query(env,"UPDATE approvals SET state='denied',owner_sub=? WHERE id=? AND state IN ('pending','approved','ready') AND expires_at>? RETURNING id",identity.sub,id,now).first();
+      return updated?new Response(null,{status:303,headers:{Location:'/owner'}}):html('<h1>Request already consumed</h1>',409);
+    }
+    const target=targetFor(env,row.target_id);
+    if(!target||!sameTarget(target,rowTarget(row))||row.state!=='pending')return html('<h1>Target changed or request already decided</h1>',409);
+    let step=null;
+    if(target.mode==='root'){
+      const bucket=Math.floor(now/900000);
+      const attempt=await query(env,`INSERT INTO root_attempts(bucket,attempts) VALUES (?,1)
+        ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1 WHERE attempts<5 RETURNING attempts`,bucket).first();
+      if(!attempt)return html('<h1>Root approval rate limit</h1>',429);
+      step=await rootStep(env.ROOT_TOTP_SECRET,form.get('otp'),now);
+      if(step===null)return html('<h1>Invalid authenticator code</h1>',403);
+    }
+    try{
+      const updated=await query(env,"UPDATE approvals SET state='approved',approved_at=?,owner_sub=?,root_step=? WHERE id=? AND state='pending' AND expires_at>? AND NOT EXISTS(SELECT 1 FROM revoked_clients WHERE client=approvals.client) RETURNING id",now,identity.sub,step,id,now).first();
+      return updated?new Response(null,{status:303,headers:{Location:'/owner'}}):html('<h1>Request already decided</h1>',409);
+    }catch{return html('<h1>Code already used or approval unavailable</h1>',409);}
+  }
+  return html('<h1>Not found</h1>',404);
+}
+export async function handle(request,env,deps={fetch,now:Date.now}){
+  try{
+    const url=new URL(request.url),now=deps.now();
+    if(url.origin!==env.APPROVAL_ORIGIN||url.protocol!=='https:')return json({error:'Unexpected origin'},421);
+    if(url.pathname==='/owner'||url.pathname.startsWith('/owner/'))return await owner(request,env,url,now,deps);
+    if(url.pathname.startsWith('/api/'))return await api(request,env,url,now);
+    return json({error:'Not found'},404);
+  }catch{return json({error:'Request could not be completed'},400);}
+}
+export default {fetch(request,env){return handle(request,env);}};

@@ -90,3 +90,11 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md), open a focused issue or pull request, a
 ### Remote operator targets (optional)
 
 Perch supports administrator-configured remote execution profiles with individually approved operator commands and separately reauthenticated root requests. See the [independent broker prerequisites and configuration](docs/remote-operator.md). Legacy local-only installations remain unchanged by default.
+
+### Cloudflare-hosted approval authority (optional)
+
+For operator/root execution without a separate approval VPS, see the
+[Cloudflare authority architecture and deployment gates](docs/cloudflare-approval.md).
+This mode uses an independently hosted owner approval service and target-bound
+signed tickets; it is not activated by default. Run protocol and state tests
+with: node --test cloudflare-approval/test/*.test.mjs.

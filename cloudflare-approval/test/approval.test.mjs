@@ -1,0 +1,138 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync,readFileSync,rmSync,realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import {join} from 'node:path';
+import { createHmac, randomBytes } from 'node:crypto';
+import {handle} from '../worker.mjs';
+import {b64,bytes,sha256,verifyTicket,signTicket} from '../protocol.mjs';
+import {executeTicket} from '../agent.mjs';
+
+// D1's prepared/bound statement surface, backed by actual SQLite with the exact
+// production schema. No production Cloudflare, SSH, or root execution involved.
+function dbFixture(){
+ const db=new DatabaseSync(':memory:');db.exec(readFileSync(new URL('../schema.sql',import.meta.url),'utf8'));
+ const D1={prepare(sql){return {bind(...args){const statement=db.prepare(sql);return {
+  async first(){return statement.get(...args)??null;},async all(){return {results:statement.all(...args)};},async run(){return statement.run(...args);}
+ };}};}};
+ return {db,D1};
+}
+const origin='https://approvals.example.test',issuer='https://perch-test.cloudflareaccess.com',audience='test-access-app',ownerSub='owner-sub',ownerEmail='owner@example.test';
+const now=Date.now();
+const rootSecret='JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+function otp(at){
+ const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';let n=0,bits=0;const out=[];
+ for(const c of rootSecret){n=(n<<5)|alphabet.indexOf(c);bits+=5;if(bits>=8){bits-=8;out.push((n>>bits)&255);}}
+ const counter=Buffer.alloc(8);counter.writeBigUInt64BE(BigInt(Math.floor(at/30000)));
+ const mac=createHmac('sha1',Buffer.from(out)).update(counter).digest(),offset=mac.at(-1)&15;
+ return String((mac.readUInt32BE(offset)&0x7fffffff)%1000000).padStart(6,'0');
+}
+async function fixture(){
+ const {db,D1}=dbFixture();
+ const access=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
+ const jwk=await crypto.subtle.exportKey('jwk',access.publicKey);jwk.kid='test-key';
+ const signer=await crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'},true,['sign','verify']);
+ const privateKey=await crypto.subtle.exportKey('jwk',signer.privateKey),publicKey=await crypto.subtle.exportKey('jwk',signer.publicKey);
+ const token=randomBytes(32).toString('base64url'),opToken=randomBytes(32).toString('base64url'),rootToken=randomBytes(32).toString('base64url');
+ const operator={id:'node-op',node:'node-one',mode:'operator',uid:process.getuid()||1000,label:'Deployment on node one'};
+ const root={id:'node-root',node:'node-one',mode:'root',uid:0,label:'Root on node one'};
+ const env={DB:D1,APPROVAL_ORIGIN:origin,ACCESS_ISSUER:issuer,ACCESS_AUDIENCE:audience,OWNER_SUB:ownerSub,OWNER_EMAIL:ownerEmail,ROOT_TOTP_SECRET:rootSecret,
+  TARGETS_JSON:JSON.stringify([operator,root]),REQUESTER_TOKEN_HASH:await sha256(token),AGENT_TOKEN_HASHES_JSON:JSON.stringify({[operator.id]:await sha256(opToken),[root.id]:await sha256(rootToken)}),SIGNING_PRIVATE_JWK:JSON.stringify(privateKey)};
+ let time=now;
+ const deps={now:()=>time,fetch:async url=>{assert.equal(url,issuer+'/cdn-cgi/access/certs');return Response.json({keys:[jwk]});}};
+ async function jwt(overrides={}){
+  const header=b64(bytes(JSON.stringify({alg:'RS256',kid:jwk.kid}))),data=b64(bytes(JSON.stringify({iss:issuer,type:'app',aud:[audience],exp:Math.floor(time/1000)+300,iat:Math.floor(time/1000),sub:ownerSub,email:ownerEmail,...overrides})));
+  const signature=await crypto.subtle.sign('RSASSA-PKCS1-v1_5',access.privateKey,bytes(header+'.'+data));
+  return header+'.'+data+'.'+b64(signature);
+ }
+ async function req(path,{auth,body,form,jwtToken,method=body||form?'POST':'GET',source=origin}={}){
+  const headers=new Headers();if(auth)headers.set('Authorization','Bearer '+auth);if(jwtToken)headers.set('Cf-Access-Jwt-Assertion',jwtToken);
+  if(form){headers.set('Origin',source);headers.set('Content-Type','application/x-www-form-urlencoded');}
+  if(body)headers.set('Content-Type','application/json');
+  return handle(new Request(origin+path,{method,headers,body:body?JSON.stringify(body):form?new URLSearchParams(form):undefined}),env,deps);
+ }
+ async function submit(target=operator,request_key='request-one',client='client-a',command='printf ok'){
+  const res=await req('/api/requests',{auth:token,body:{target_id:target.id,client,request_key,command,cwd:realpathSync('/tmp'),timeout:10}});return [res.status,await res.json()];
+ }
+ async function decide(id,decision,code,extra={}){
+  return req('/owner/decide',{jwtToken:await jwt(),form:{id,decision,...(code?{otp:code}:{})},...extra});
+ }
+ const execute=(id,client='client-a')=>req('/api/requests/'+id+'/execute',{auth:token,body:{client}});
+ const claim=(target,auth)=>req('/api/agents/'+target.id+'/claim',{auth,body:{}});
+ return {db,env,operator,root,token,rootToken,opToken,publicKey,privateKey,req,jwt,submit,decide,execute,claim,setTime:t=>{time=t;}};
+}
+
+test('independent authority: exact owner, separate agent tokens, explicit execution and one-time signed claim',async()=>{
+ const f=await fixture();try{
+  const [status,job]=await f.submit();assert.equal(status,201);assert.equal(job.status,'pending');
+  assert.equal((await f.submit())[1].id,job.id);assert.equal((await f.submit(f.operator,'request-one','client-a','printf other'))[0],409);
+  assert.equal((await f.req('/owner')).status,403);
+  assert.equal((await f.req('/owner',{jwtToken:await f.jwt({sub:'intruder'})})).status,403);
+  assert.equal((await f.req('/owner',{jwtToken:await f.jwt({aud:['wrong']})})).status,403);
+  assert.equal((await f.req('/owner',{jwtToken:await f.jwt({exp:1})})).status,403);
+  assert.equal((await f.req('/owner',{jwtToken:await f.jwt()})).status,200);
+  assert.equal((await f.decide(job.id,'approve',null,{source:'https://third-party.test'})).status,403);
+  assert.equal((await f.claim(f.operator,f.rootToken)).status,401);
+  assert.equal((await (await f.claim(f.operator,f.opToken)).json()).ticket,null);
+  assert.equal((await (await f.execute(job.id)).json()).status,'pending');
+  assert.equal((await f.decide(job.id,'approve')).status,303);
+  assert.equal((await (await f.claim(f.operator,f.opToken)).json()).ticket,null);
+  assert.equal((await f.execute(job.id,'client-b')).status,404);
+  assert.equal((await (await f.execute(job.id)).json()).status,'ready');
+  const claims=await Promise.all([f.claim(f.operator,f.opToken),f.claim(f.operator,f.opToken)]);
+  const envelopes=(await Promise.all(claims.map(r=>r.json()))).map(r=>r.ticket).filter(Boolean);
+  assert.equal(envelopes.length,1);
+  const ticket=await verifyTicket(envelopes[0],f.publicKey,f.operator,now);
+  assert.equal(ticket.command,'printf ok');assert.equal(ticket.client,'client-a');assert.equal(ticket.id,job.id);
+  await assert.rejects(verifyTicket(envelopes[0],f.publicKey,f.root,now),/different target/);
+  await assert.rejects(verifyTicket({...envelopes[0],payload:b64(bytes(JSON.stringify({...ticket,command:'printf changed'})))},f.publicKey,f.operator,now),/signature/);
+  const done=await f.req('/api/agents/'+f.operator.id+'/result',{auth:f.opToken,body:{id:job.id,status:'succeeded',exit_code:0,output:'ok'}});assert.equal(done.status,200);
+  assert.equal((await f.req('/api/requests/'+job.id+'?client=client-b',{auth:f.token})).status,404);
+  assert.equal((await (await f.req('/api/requests/'+job.id+'?client=client-a',{auth:f.token})).json()).output,'ok');
+ }finally{f.db.close();}
+});
+
+test('root proof is mandatory and single-use; revocation before claim and expiry block execution',async()=>{
+ const f=await fixture();try{
+  const [,root]=await f.submit(f.root,'root-one'),[,second]=await f.submit(f.root,'root-two');
+  assert.equal((await f.decide(root.id,'approve')).status,403);
+  assert.equal((await f.decide(root.id,'always',otp(now))).status,400);
+  assert.equal((await f.decide(root.id,'approve',otp(now))).status,303);
+  assert.equal((await f.decide(second.id,'approve',otp(now))).status,409);
+  assert.equal((await (await f.execute(root.id)).json()).status,'ready');
+  assert.equal((await f.decide(root.id,'deny')).status,303);
+  assert.equal((await (await f.claim(f.root,f.rootToken)).json()).ticket,null);
+  f.setTime(now+610000);
+  assert.equal((await f.decide(second.id,'approve',otp(now+610000))).status,409);
+  const [,third]=await f.submit(f.operator,'operator-revoke');
+  assert.equal((await f.decide(third.id,'approve')).status,303);
+  await f.execute(third.id);
+  assert.equal((await f.req('/api/clients/revoke',{auth:f.token,body:{client:'client-a'}})).status,200);
+  assert.equal((await (await f.claim(f.operator,f.opToken)).json()).ticket,null);
+ }finally{f.db.close();}
+});
+test('agent requires independently signed exact target, matching OS account, fresh ticket and durable replay marker',async()=>{
+ const f=await fixture();const dir=mkdtempSync(join(tmpdir(),'perch-agent-test-'));try{
+  const ticket={version:1,id:crypto.randomUUID(),client:'client-a',target:f.operator,command:'printf agent-proof',cwd:realpathSync('/tmp'),timeout:10,approvedAt:now,claimedAt:now,expiresAt:now+60000};
+  const envelope=await signTicket(ticket,f.privateKey);
+  const config={target:f.operator,publicKey:f.publicKey,stateDir:realpathSync(dir)};
+  let called=0;const deps={now:()=>now,actualUid:f.operator.uid,execute:async approved=>{called++;assert.equal(approved.command,ticket.command);return 'safe-test';}};
+  await assert.rejects(executeTicket(envelope,{...config,target:f.root},deps),/identity mismatch/);
+  await assert.rejects(executeTicket(envelope,config,{...deps,now:()=>now+60000}),/expired/);
+  assert.equal(await executeTicket(envelope,config,deps),'safe-test');
+  await assert.rejects(executeTicket(envelope,config,deps),/already consumed/);
+  assert.equal(called,1);
+ }finally{f.db.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('verified operator ticket invokes actual harmless shell once, never escalates to root',async()=>{
+ if(process.getuid()===0)return;
+ const f=await fixture();const dir=mkdtempSync(join(tmpdir(),'perch-agent-shell-'));
+ try{
+  const t={version:1,id:crypto.randomUUID(),client:'client-a',target:f.operator,command:'printf "operator:%s" "$(/usr/bin/id -u)"',cwd:realpathSync('/tmp'),timeout:10,approvedAt:now,claimedAt:now,expiresAt:now+60000};
+  const envelope=await signTicket(t,f.privateKey);
+  const result=await executeTicket(envelope,{target:f.operator,publicKey:f.publicKey,stateDir:realpathSync(dir)});
+  assert.equal(result.status,'succeeded');assert.equal(result.output,'operator:'+process.getuid());
+ }finally{f.db.close();rmSync(dir,{recursive:true,force:true});}
+});

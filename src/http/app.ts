@@ -10,6 +10,7 @@ import { type Configuration } from '../config.js';
 import { dashboard, rulesPage } from './dashboard.js';
 import { page, icon, escape } from './views.js';
 import { mcp } from './mcp.js';
+import { EdgeApproval } from '../edge-approval.js';
 
 export function application(
   store: Store,
@@ -20,6 +21,7 @@ export function application(
   commit: string,
 ): express.Express {
   const app = express();
+  const edge=config.EDGE_APPROVAL_ORIGIN?new EdgeApproval(config.EDGE_APPROVAL_ORIGIN,config.EDGE_REQUESTER_TOKEN,config.EDGE_DEFAULT_TARGET):undefined;
   app.disable('x-powered-by');
   if (config.TRUST_PROXY)
     app.set(
@@ -72,14 +74,16 @@ export function application(
   app.post('/login', owner.login);
   app.post('/logout', owner.require, owner.logout);
   app.get('/approvals', owner.require, (req, res) => {
+    if(edge){res.redirect(303,edge.ownerURL);return;}
     const session = owner.get(req);
     if (!session) throw new Error('Owner session missing');
     res.send(
       dashboard(store, session.csrf, typeof req.query.view === 'string' ? req.query.view : '', version),
     );
   });
-  app.get('/rules', owner.require, (req, res) => res.send(rulesPage(store, owner.get(req)!.csrf)));
+  app.get('/rules', owner.require, (req, res) => edge?res.status(409).send('Independent approvals do not use local saved rules'):res.send(rulesPage(store, owner.get(req)!.csrf)));
   app.post('/approvals/:id', owner.require, (req, res) => {
+    if(edge){res.status(409).send('Approval is controlled by the independent authority');return;}
     const { decision } = z.object({ decision: z.enum(['once', 'always', 'deny']) }).parse(req.body);
     const id=z.string().uuid().parse(req.params.id);
     const job=store.get(id);
@@ -122,8 +126,9 @@ export function application(
       ),
     );
   });
-  app.post('/clients/:id/disable', owner.require, (req, res) => {
+  app.post('/clients/:id/disable', owner.require, async (req, res) => {
     const clientId = z.string().min(1).max(256).parse(req.params.id);
+    if(edge)await edge.revoke(clientId);
     oauth.revokeClient(clientId);
     runner.cancelClient(clientId);
     res.redirect(303, '/clients');
@@ -172,7 +177,7 @@ export function application(
     }),
   );
   app.use(mcpAuthRouter(authOptions));
-  app.post('/mcp', mcp(store, runner, oauth, config, version));
+  app.post('/mcp', mcp(store, runner, oauth, config, version,edge));
   app.all('/mcp', (_req, res) => {
     res.status(405).set('Allow', 'POST').end();
   });
