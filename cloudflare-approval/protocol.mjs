@@ -1,6 +1,6 @@
 // Shared wire contract; the private signing key lives only in the approval authority.
 const encoder = new TextEncoder();
-const decoder = new TextDecoder('utf-8', {fatal:true});
+const decoder = new TextDecoder('utf-8', {fatal:true,ignoreBOM:false});
 export const bytes = value => encoder.encode(value);
 export const b64 = value => btoa(String.fromCharCode(...new Uint8Array(value))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
 export function unb64(value) {

@@ -1,5 +1,5 @@
 import {bytes,unb64,sha256} from './protocol.mjs';
-const parse = data => JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(unb64(data)));
+const parse = data => JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:false}).decode(unb64(data)));
 export async function ownerIdentity(request,env,fetcher=fetch,now=Date.now()) {
   const jwt=request.headers.get('Cf-Access-Jwt-Assertion');
   if(!jwt||jwt.length>16000) throw new Error('Owner authentication required');

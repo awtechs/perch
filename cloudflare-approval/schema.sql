@@ -29,3 +29,11 @@ CREATE TABLE IF NOT EXISTS revoked_clients (
   client TEXT PRIMARY KEY,
   revoked_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS owner_factor (
+  owner_sub TEXT PRIMARY KEY,
+  ciphertext TEXT NOT NULL,
+  iv TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('pending','active')),
+  expires_at INTEGER NOT NULL,
+  confirmed_step INTEGER
+);

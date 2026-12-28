@@ -49,8 +49,14 @@ service prevents an agent token from minting new valid approval tickets.
    enrolled agent. Generate independent random 256-bit URL-safe bearer
    credentials for the MCP bridge and each agent, save plaintext only in
    their respective private configs and SHA-256 Base64URL digests in Worker
-   secrets. Enrol the separate root authenticator through a secure owner-only
-   channel. Never paste live secrets into chat, code, build logs or public repos.
+   secrets. For owner-only authenticator enrollment, configure an independent
+   random 32-byte Base64URL MFA_ENCRYPTION_KEY Worker secret and set
+   MFA_ENROLLMENT_ENABLED=true. The authenticated owner uses the owner dashboard
+   to generate and confirm a one-time TOTP secret; the Worker encrypts it in D1.
+   The confirming OTP cannot approve a root command. Disable the enrollment flag
+   after confirmation; the active factor remains valid. An existing active
+   factor cannot be reset by a normal owner session. Never paste live secrets
+   into chat, code, build logs or public repos.
 3. Configure TARGETS_JSON with reviewed entries such as
    {"id":"node-one-operator","node":"node-one","mode":"operator","uid":1001,"label":"Node one deployment account"}.
    UID must match the actual account. Audit sudo, Docker socket, writable

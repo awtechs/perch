@@ -1,5 +1,6 @@
 import {safeId,jobId,validCwd,validCommand,validTarget,signTicket,bytes} from './protocol.mjs';
-import {ownerIdentity,verifyBearer,rootStep} from './access.mjs';
+import {ownerIdentity,verifyBearer} from './access.mjs';
+import {factorStatus,beginFactor,allowRootAttempt,confirmFactor,verifyRootFactor} from './factor.mjs';
 const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
 const escape=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const html=(body,status=200)=>new Response('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Perch approvals</title><style>body{font:16px system-ui;max-width:760px;margin:auto;padding:24px;background:#eef2f6;color:#142333}article{background:white;padding:20px;border-radius:16px;margin:16px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#102233;color:white;padding:16px;border-radius:10px}button,input{font:inherit;padding:12px;margin:5px}button{cursor:pointer}h1{letter-spacing:-.05em}</style>'+body+'</html>',{status,headers:{'Content-Type':'text/html;charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}});
@@ -16,7 +17,7 @@ async function limitedBody(request,max=100000){
   const claimed=Number(request.headers.get('Content-Length')??0);
   if(claimed>max)throw new Error('Request too large');
   const reader=request.body?.getReader();if(!reader)throw new Error('Body required');
-  let size=0;const decoder=new TextDecoder('utf-8',{fatal:true});let text='';
+  let size=0;const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:false});let text='';
   try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>max){await reader.cancel();throw new Error('Request too large');}text+=decoder.decode(value,{stream:true});}return text+decoder.decode();}
   finally{reader.releaseLock();}
 }
@@ -107,7 +108,24 @@ async function owner(request,env,url,now,deps){
       (r.state==='pending'||r.state==='approved'||r.state==='ready'?'<form action="/owner/decide" method="post"><input type="hidden" name="id" value="'+escape(r.id)+'">'+
       (r.state==='pending'?(t.mode==='root'?'<p>Root access requires a fresh authenticator code.</p><input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>':'')+'<button name="decision" value="approve">Approve once</button>':'')+
       '<button formnovalidate name="decision" value="deny">Deny / revoke</button></form>':'')+(r.output?'<details><summary>Output</summary><pre>'+escape(r.output)+'</pre></details>':'')+'</article>';}).join('');
-    return html('<h1>Perch approvals</h1><p>Independent approval authority · '+escape(identity.email)+'</p>'+cards);
+    const status=await factorStatus(env,identity.sub,now);
+    const security='<article><h2>Root authenticator</h2><p>Status: '+escape(status)+'</p>'+
+      (status==='unconfigured'&&env.MFA_ENROLLMENT_ENABLED==='true'?'<form method="post" action="/owner/factor/setup"><button>Set up authenticator</button></form>':
+      status==='pending'?'<form method="post" action="/owner/factor/confirm"><label>Authenticator code <input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required></label><button>Confirm enrollment</button></form>':'')+'</article>';
+    return html('<h1>Perch approvals</h1><p>Independent approval authority · '+escape(identity.email)+'</p>'+security+cards);
+  }
+  if(request.method==='POST'&&['/owner/factor/setup','/owner/factor/confirm'].includes(url.pathname)){
+    if(request.headers.get('Origin')!==env.APPROVAL_ORIGIN||request.headers.get('Sec-Fetch-Site')==='cross-site')return html('<h1>Invalid approval origin</h1>',403);
+    if(env.MFA_ENROLLMENT_ENABLED!=='true')return html('<h1>Enrollment unavailable</h1>',403);
+    if(url.pathname==='/owner/factor/setup'){
+      try{
+        const secret=await beginFactor(env,identity.sub,now);
+        return html('<h1>Set up root authenticator</h1><p>In your authenticator, add a time-based account named Perch Root and enter this key. This is displayed once. Do not share it.</p><pre>'+escape(secret)+'</pre><form method="post" action="/owner/factor/confirm"><label>Authenticator code <input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required></label><button>Confirm enrollment</button></form>');
+      }catch{return html('<h1>Enrollment unavailable</h1><p>Wait until any pending enrollment expires or contact the account owner.</p>',409);}
+    }
+    if(!await allowRootAttempt(env,now))return html('<h1>Root approval rate limit</h1>',429);
+    const form=new URLSearchParams(await limitedBody(request,4096));
+    return await confirmFactor(env,identity.sub,form.get('otp'),now)?new Response(null,{status:303,headers:{Location:'/owner'}}):html('<h1>Invalid or expired authenticator enrollment</h1>',403);
   }
   if(request.method==='POST'&&url.pathname==='/owner/decide'){
     if(request.headers.get('Origin')!==env.APPROVAL_ORIGIN||request.headers.get('Sec-Fetch-Site')==='cross-site')return html('<h1>Invalid approval origin</h1>',403);
@@ -123,11 +141,8 @@ async function owner(request,env,url,now,deps){
     if(!target||!sameTarget(target,rowTarget(row))||row.state!=='pending')return html('<h1>Target changed or request already decided</h1>',409);
     let step=null;
     if(target.mode==='root'){
-      const bucket=Math.floor(now/900000);
-      const attempt=await query(env,`INSERT INTO root_attempts(bucket,attempts) VALUES (?,1)
-        ON CONFLICT(bucket) DO UPDATE SET attempts=attempts+1 WHERE attempts<5 RETURNING attempts`,bucket).first();
-      if(!attempt)return html('<h1>Root approval rate limit</h1>',429);
-      step=await rootStep(env.ROOT_TOTP_SECRET,form.get('otp'),now);
+      if(!await allowRootAttempt(env,now))return html('<h1>Root approval rate limit</h1>',429);
+      step=await verifyRootFactor(env,identity.sub,form.get('otp'),now);
       if(step===null)return html('<h1>Invalid authenticator code</h1>',403);
     }
     try{

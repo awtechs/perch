@@ -21,9 +21,9 @@ function dbFixture(){
 const origin='https://approvals.example.test',issuer='https://perch-test.cloudflareaccess.com',audience='test-access-app',ownerSub='owner-sub',ownerEmail='owner@example.test';
 const now=Date.now();
 const rootSecret='JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
-function otp(at){
+function otp(at,secret=rootSecret){
  const alphabet='ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';let n=0,bits=0;const out=[];
- for(const c of rootSecret){n=(n<<5)|alphabet.indexOf(c);bits+=5;if(bits>=8){bits-=8;out.push((n>>bits)&255);}}
+ for(const c of secret){n=(n<<5)|alphabet.indexOf(c);bits+=5;if(bits>=8){bits-=8;out.push((n>>bits)&255);}}
  const counter=Buffer.alloc(8);counter.writeBigUInt64BE(BigInt(Math.floor(at/30000)));
  const mac=createHmac('sha1',Buffer.from(out)).update(counter).digest(),offset=mac.at(-1)&15;
  return String((mac.readUInt32BE(offset)&0x7fffffff)%1000000).padStart(6,'0');
@@ -135,4 +135,28 @@ test('verified operator ticket invokes actual harmless shell once, never escalat
   const result=await executeTicket(envelope,{target:f.operator,publicKey:f.publicKey,stateDir:realpathSync(dir)});
   assert.equal(result.status,'succeeded');assert.equal(result.output,'operator:'+process.getuid());
  }finally{f.db.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('owner enrolls encrypted root factor in protected UI; no secret exchange, reset or OTP replay',async()=>{
+ const f=await fixture();try{
+  delete f.env.ROOT_TOTP_SECRET;f.env.MFA_ENCRYPTION_KEY=randomBytes(32).toString('base64url');
+  const form=async(path,values={})=>f.req(path,{jwtToken:await f.jwt(),form:values});
+  const start='/owner/factor/setup',confirm='/owner/factor/confirm';
+  assert.equal((await form(start)).status,403);
+  f.env.MFA_ENROLLMENT_ENABLED='true';
+  assert.equal((await f.req(start,{jwtToken:await f.jwt({sub:'wrong'}),form:{}})).status,403);
+  const setup=await form(start);assert.equal(setup.status,200);
+  const secret=(await setup.text()).match(/<pre>([A-Z2-7]{32})<\/pre>/)[1];
+  const stored=f.db.prepare('SELECT * FROM owner_factor').get();
+  assert.notEqual(stored.ciphertext,secret);assert.equal(stored.state,'pending');
+  assert.equal((await form(start)).status,409);
+  assert.equal((await form(confirm,{otp:otp(now,secret)})).status,303);
+  assert.equal(f.db.prepare('SELECT state FROM owner_factor').get().state,'active');
+  assert.equal((await form(start)).status,409);
+  const [,job]=await f.submit(f.root,'new-root');
+  assert.equal((await f.decide(job.id,'approve',otp(now,secret))).status,403);
+  f.setTime(now+30000);
+  assert.equal((await f.decide(job.id,'approve',otp(now+30000,secret))).status,303);
+  assert.equal((await (await f.req('/owner',{jwtToken:await f.jwt()})).text()).includes(secret),false);
+ }finally{f.db.close();}
 });
