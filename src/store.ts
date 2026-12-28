@@ -1,11 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { LOCAL_TARGET, type ExecutionTarget } from './targets.js';
 
 export const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
 const statusSchema = z.enum(['pending', 'approved', 'denied', 'expired', 'running', 'succeeded', 'failed', 'interrupted']);
 const jobSchema = z.object({
   id: z.string(), client_id: z.string(), command: z.string(), cwd: z.string(), timeout: z.number(),
+  target_id: z.string(), target_mode: z.enum(['local','operator','root']), target_fingerprint: z.string(), target_label:z.string(),
   status: statusSchema, created: z.number(), output: z.string(), exit_code: z.number().nullable(),
   approval_kind: z.enum(['once', 'rule']).nullable(), approval_rule_id: z.string().nullable(),
   idempotency_key: z.string().nullable(), approved_at: z.number().nullable(), started_at: z.number().nullable(),
@@ -28,7 +30,7 @@ export class Store {
     `);
     this.transaction(() => {
       const columns = new Set(z.array(z.object({ name: z.string() })).parse(this.db.prepare('PRAGMA table_info(jobs)').all()).map(column => column.name));
-      for (const [name, definition] of Object.entries({ approval_kind: 'TEXT', approval_rule_id: 'TEXT', idempotency_key: 'TEXT', approved_at: 'INTEGER', started_at: 'INTEGER', ended_at: 'INTEGER', pid: 'INTEGER', output_truncated: 'INTEGER NOT NULL DEFAULT 0' })) {
+      for (const [name, definition] of Object.entries({ target_id: "TEXT NOT NULL DEFAULT 'local'", target_mode: "TEXT NOT NULL DEFAULT 'local'", target_fingerprint: "TEXT NOT NULL DEFAULT 'local-v1'", target_label: "TEXT NOT NULL DEFAULT 'Local service account'", approval_kind: 'TEXT', approval_rule_id: 'TEXT', idempotency_key: 'TEXT', approved_at: 'INTEGER', started_at: 'INTEGER', ended_at: 'INTEGER', pid: 'INTEGER', output_truncated: 'INTEGER NOT NULL DEFAULT 0' })) {
         if (!columns.has(name)) this.db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${definition}`);
       }
       const ruleColumns = z.array(z.object({ name: z.string() })).parse(this.db.prepare('PRAGMA table_info(rules)').all());
@@ -37,7 +39,7 @@ export class Store {
         CREATE INDEX IF NOT EXISTS jobs_client_status ON jobs(client_id,status);
         CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created);
         CREATE INDEX IF NOT EXISTS audit_job ON audit(job_id,id);
-        PRAGMA user_version=1;`);
+        PRAGMA user_version=2;`);
     });
   }
   transaction<T>(operation: () => T): T {
@@ -83,14 +85,14 @@ export class Store {
   expire(): void {
     this.db.prepare("UPDATE jobs SET status='expired',ended_at=? WHERE status IN ('pending','approved') AND created<?").run(Date.now(), Date.now() - 600_000);
   }
-  request(client: string, command: string, cwd: string, timeout: number, key?: string): Job {
+  request(client: string, command: string, cwd: string, timeout: number, key?: string, target:ExecutionTarget=LOCAL_TARGET): Job {
     return this.transaction(() => {
       if (!this.enabled(client)) throw new Error('Client is disabled');
       if (key) {
         const existing = this.db.prepare('SELECT * FROM jobs WHERE client_id=? AND idempotency_key=?').get(client, key);
         if (existing) {
           const job = jobSchema.parse(existing);
-          if (job.command !== command || job.cwd !== cwd || job.timeout !== timeout) throw new Error('Idempotency key already belongs to another command');
+          if (job.command !== command || job.cwd !== cwd || job.timeout !== timeout || job.target_id!==target.id || job.target_mode!==target.mode || job.target_fingerprint!==target.fingerprint) throw new Error('Idempotency key already belongs to another command');
           return this.get(job.id, client);
         }
       }
@@ -99,10 +101,10 @@ export class Store {
       if (outstanding.count >= 20) throw new Error('Too many outstanding approvals');
       const global = z.object({ count: z.number() }).parse(this.db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE status IN ('pending','approved')").get());
       if (global.count >= 200) throw new Error('Approval queue is full');
-      const row = this.db.prepare('SELECT id FROM rules WHERE client_id=? AND command=? AND cwd=? AND max_timeout>=?').get(client, command, cwd, timeout);
+      const row = target.mode==='local' ? this.db.prepare('SELECT id FROM rules WHERE client_id=? AND command=? AND cwd=? AND max_timeout>=?').get(client, command, cwd, timeout) : undefined;
       const ruleId = row ? z.object({ id: z.string() }).parse(row).id : null;
       const id = randomUUID(); const now = Date.now();
-      this.db.prepare('INSERT INTO jobs(id,client_id,command,cwd,timeout,status,created,approval_kind,approval_rule_id,idempotency_key,approved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id, client, command, cwd, timeout, ruleId ? 'approved' : 'pending', now, ruleId ? 'rule' : null, ruleId, key ?? null, ruleId ? now : null);
+      this.db.prepare('INSERT INTO jobs(id,client_id,command,cwd,timeout,status,created,approval_kind,approval_rule_id,idempotency_key,approved_at,target_id,target_mode,target_fingerprint,target_label) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, client, command, cwd, timeout, ruleId ? 'approved' : 'pending', now, ruleId ? 'rule' : null, ruleId, key ?? null, ruleId ? now : null,target.id,target.mode,target.fingerprint,target.label);
       this.audit(client, ruleId ? 'rule_matched' : 'approval_requested', id);
       return this.get(id, client);
     });
@@ -118,11 +120,13 @@ export class Store {
     }
     return job;
   }
-  decide(id: string, decision: 'once' | 'always' | 'deny'): void {
+  decide(id: string, decision: 'once' | 'always' | 'deny', rootVerified=false): void {
     this.transaction(() => {
       const job = this.get(id);
-      if (job.status !== 'pending') throw new Error('This request is no longer pending');
+      if (job.status !== 'pending' && !(job.status==='approved' && decision==='deny')) throw new Error('This request is no longer pending or revocable');
       if (!this.enabled(job.client_id)) throw new Error('Client is disabled');
+      if (job.target_mode!=='local' && decision==='always') throw new Error('Remote access requires individual approval');
+      if (job.target_mode==='root' && decision!=='deny' && !rootVerified) throw new Error('Root requires fresh owner authentication');
       let ruleId: string | null = null;
       if (decision === 'always') {
         ruleId = randomUUID();
@@ -130,7 +134,14 @@ export class Store {
         ruleId = z.object({ id: z.string() }).parse(this.db.prepare('SELECT id FROM rules WHERE client_id=? AND command=? AND cwd=?').get(job.client_id, job.command, job.cwd)).id;
       }
       this.db.prepare('UPDATE jobs SET status=?,approval_kind=?,approval_rule_id=?,approved_at=? WHERE id=?').run(decision === 'deny' ? 'denied' : 'approved', decision === 'always' ? 'rule' : 'once', ruleId, Date.now(), id);
-      this.audit('owner', `approve_${decision}`, id);
+      this.audit('owner',job.target_mode==='root'&&decision==='once'?'root_approved_with_fresh_auth':`approve_${decision}`,id);
+    });
+  }
+  revokeRootApprovals():void {
+    this.transaction(()=>{
+      const rows=z.array(z.object({id:z.string()})).parse(this.db.prepare("SELECT id FROM jobs WHERE target_mode='root' AND status='approved'").all());
+      this.db.prepare("UPDATE jobs SET status='denied',ended_at=? WHERE target_mode='root' AND status='approved'").run(Date.now());
+      for(const row of rows)this.audit('owner','root_approval_revoked',row.id);
     });
   }
   claim(id: string, client: string): Job {
@@ -138,6 +149,7 @@ export class Store {
       const job = this.get(id, client);
       if (!this.enabled(client)) throw new Error('Client is disabled');
       if (job.status !== 'approved') throw new Error(`Cannot execute a ${job.status} request`);
+      if (job.target_mode!=='local' && job.approval_kind!=='once') throw new Error('Remote access requires individual approval');
       if (job.approval_kind === 'rule' && !this.db.prepare('SELECT id FROM rules WHERE id=? AND client_id=? AND command=? AND cwd=? AND max_timeout>=?').get(job.approval_rule_id, client, job.command, job.cwd, job.timeout)) throw new Error('Saved approval was revoked');
       const changed = this.db.prepare("UPDATE jobs SET status='running',started_at=? WHERE id=? AND client_id=? AND status='approved'").run(Date.now(), id, client);
       if (changed.changes !== 1) throw new Error('Request already consumed');

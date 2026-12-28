@@ -26,7 +26,7 @@ export class Owner {
   constructor(
     password: string,
     private readonly secure: boolean,
-    store: Store,
+    private readonly store: Store,
     dir: string,
     private readonly label: string,
   ) {
@@ -129,6 +129,10 @@ export class Owner {
     this.attempts.delete(req.ip ?? req.socket.remoteAddress ?? 'unknown');
     return true;
   }
+  verifyRootApproval(req:Request,res:Response):boolean {
+    if (!this.sec.enabled) { this.error(res,'Enable your authenticator before approving root access.',403); return false; }
+    return this.valid(req,res);
+  }
   login: RequestHandler = (req, res) => {
     const s = this.get(req);
     if (!s || s.csrf !== req.body?.csrf) {
@@ -169,6 +173,7 @@ export class Owner {
     res.redirect(303, '/login');
   };
   private clear() {
+    this.store.revokeRootApprovals();
     this.sessions.clear();
     this.reset = undefined;
     this.generation++;

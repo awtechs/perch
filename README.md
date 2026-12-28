@@ -86,3 +86,7 @@ See the [threat model](docs/threat-model.md) and [security policy](SECURITY.md).
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md), open a focused issue or pull request, and include evidence for changed behaviour. Security issues should be reported privately. Perch is licensed under [MIT](LICENSE).
 
+
+### Remote operator targets (optional)
+
+Perch supports administrator-configured remote execution profiles with individually approved operator commands and separately reauthenticated root requests. See the [independent broker prerequisites and configuration](docs/remote-operator.md). Legacy local-only installations remain unchanged by default.

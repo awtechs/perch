@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { Store } from '../store.js';
-import { Runner, directory } from '../runner.js';
+import { Runner } from '../runner.js';
 import { type Configuration } from '../config.js';
 import { OAuthProvider, COMMAND_SCOPE } from '../auth/oauth.js';
 
@@ -23,14 +23,16 @@ export function mcp(store:Store,runner:Runner,oauth:OAuthProvider,config:Configu
     const securitySchemes=[{type:'oauth2',scopes:[COMMAND_SCOPE]}];
     const result=(value:object):{content:Array<{type:'text';text:string}>} => ({content:[{type:'text',text:JSON.stringify(value)}]});
     server.registerTool('request_command',{
-      title:'Request a VPS command',description:'Queue an arbitrary non-interactive Bash command for owner approval. Saved rules match this authenticated client, exact command and canonical working directory. Provide an idempotency key for safe retries. Never include credentials in command text.',
-      inputSchema:{command:z.string().min(1).max(16384).refine(command=>!command.includes('\0')),cwd:z.string().max(4096),timeout_seconds:z.number().int().min(1).max(300).default(60),idempotency_key:z.string().min(1).max(128).optional()},
+      title:'Request a VPS command',description:'Queue a non-interactive Bash command on an available execution target for owner approval. Remote targets require separate approval; root requires fresh owner authentication. Saved rules match this authenticated client, exact command and canonical working directory. Provide an idempotency key for safe retries. Never include credentials in command text.',
+      inputSchema:{target_id:z.string().regex(/^[a-z][a-z0-9-]{0,47}$/).default('local'),command:z.string().min(1).max(16384).refine(command=>!command.includes('\0')),cwd:z.string().max(4096),timeout_seconds:z.number().int().min(1).max(300).default(60),idempotency_key:z.string().min(1).max(128).optional()},
       annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:true},_meta:{securitySchemes},
-    },async({command,cwd,timeout_seconds,idempotency_key})=>{
-      const job=store.request(client,command,directory(cwd),timeout_seconds,idempotency_key);
+    },async({target_id,command,cwd,timeout_seconds,idempotency_key})=>{
+      const prepared=runner.prepareTarget(target_id,cwd);
+      const job=store.request(client,command,prepared.cwd,timeout_seconds,idempotency_key,prepared.target);
       if(job.status==='approved' && runner.available)runner.start(job.id,client);
       return result({...store.get(job.id,client),approval_url:`${config.PUBLIC_URL}/approvals`});
     });
+    server.registerTool('list_execution_targets',{title:'List server execution targets',description:'List the owner-configured execution targets and access levels. No credentials are returned.',inputSchema:{},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},_meta:{securitySchemes}},async()=>result({targets:runner.executionTargets().map(({id,mode,label})=>({id,mode,label}))}));
     server.registerTool('execute_approved_command',{
       title:'Execute an approved command',description:'Execute an approved request at most once. This tool cannot change the stored command, directory or timeout. Poll get_command_result for output.',
       inputSchema:{request_id:z.string().uuid()},annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:true,openWorldHint:true},_meta:{securitySchemes},

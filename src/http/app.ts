@@ -81,7 +81,11 @@ export function application(
   app.get('/rules', owner.require, (req, res) => res.send(rulesPage(store, owner.get(req)!.csrf)));
   app.post('/approvals/:id', owner.require, (req, res) => {
     const { decision } = z.object({ decision: z.enum(['once', 'always', 'deny']) }).parse(req.body);
-    store.decide(z.string().uuid().parse(req.params.id), decision);
+    const id=z.string().uuid().parse(req.params.id);
+    const job=store.get(id);
+    const rootVerified=job.target_mode==='root' && decision==='once';
+    if (rootVerified && !owner.verifyRootApproval(req,res)) return;
+    store.decide(id,decision,rootVerified);
     res.redirect(303, '/approvals');
   });
   app.post('/rules/:id/revoke', owner.require, (req, res) => {
