@@ -26,7 +26,11 @@ const readJSON=async request=>JSON.parse(await limitedBody(request));
 const activeTrustSQL = `EXISTS(SELECT 1 FROM trusted_sessions ts WHERE ts.id=approvals.trust_session_id AND ts.client=approvals.client AND ts.target_id=approvals.target_id AND ts.target_json=approvals.target_json AND ts.revoked_at IS NULL AND ts.expires_at>?)`;
 const trustGuardSQL = `(approvals.trust_session_id IS NULL OR ${activeTrustSQL})`;
 const maxTrustMinutes=target=>target.mode==='root'?1440:10080;
-const publicRow=row=>({id:row.id,status:row.state,target:rowTarget(row),created_at:row.created_at,expires_at:row.expires_at,output:row.output,exit_code:row.exit_code});
+// Claims are never reissued. After ticket validity + command timeout + reporting
+// grace, present an explicitly unknown outcome instead of a perpetual running
+// state. Keep the durable claim intact so late, authenticated results reconcile.
+const claimOverdue=(row,now)=>row.state==='claimed'&&now>=Math.min(row.expires_at,row.claimed_at+60000)+row.timeout*1000+30000;
+const publicRow=(row,now)=>{const unknown=claimOverdue(row,now);return {id:row.id,status:unknown?'failed':row.state,target:rowTarget(row),created_at:row.created_at,expires_at:row.expires_at,output:unknown?'Execution outcome unknown: result not received. Do not retry until target state is verified. A late original result may reconcile this status.':row.output,exit_code:row.exit_code,phase:unknown?'outcome_unknown':row.state,outcome_unknown:unknown,claimed_at:row.claimed_at};};
 async function expire(env,now){
   await query(env,`UPDATE approvals SET state=CASE WHEN expires_at<=? THEN 'expired' ELSE 'denied' END
     WHERE state IN ('pending','approved','ready') AND (expires_at<=? OR (trust_session_id IS NOT NULL AND NOT ${activeTrustSQL}))`,now,now,now).run();
@@ -56,7 +60,7 @@ async function api(request,env,url,now){
     const existing=row??await query(env,'SELECT * FROM approvals WHERE client=? AND request_key=?',p.client,p.request_key).first();
     if(!existing)return json({error:'Queue full'},429);
     if(!sameTarget(target,rowTarget(existing))||existing.command!==p.command||existing.cwd!==p.cwd||existing.timeout!==p.timeout)return json({error:'Idempotency conflict'},409);
-    return json({...publicRow(existing),approval_url:env.APPROVAL_ORIGIN+'/owner'},row?201:200);
+    return json({...publicRow(existing,now),approval_url:env.APPROVAL_ORIGIN+'/owner'},row?201:200);
   }
   const status=url.pathname.match(/^\/api\/requests\/([0-9a-f-]+)$/);
   if(status&&request.method==='GET'){
@@ -64,7 +68,7 @@ async function api(request,env,url,now){
     if(!jobId(status[1])||!safeId(url.searchParams.get('client')))return json({error:'Invalid request'},400);
     await expire(env,now);
     const row=await query(env,'SELECT * FROM approvals WHERE id=? AND client=?',status[1],url.searchParams.get('client')).first();
-    return row?json(publicRow(row)):json({error:'Not found'},404);
+    return row?json(publicRow(row,now)):json({error:'Not found'},404);
   }
   const execute=url.pathname.match(/^\/api\/requests\/([0-9a-f-]+)\/execute$/);
   if(execute&&request.method==='POST'){
@@ -75,7 +79,7 @@ async function api(request,env,url,now){
     if(await query(env,'SELECT 1 FROM revoked_clients WHERE client=?',p.client).first())return json({error:'Client revoked'},403);
     const updated=await query(env,`UPDATE approvals SET state='ready' WHERE id=? AND client=? AND state='approved' AND expires_at>? AND ${trustGuardSQL} AND NOT EXISTS(SELECT 1 FROM revoked_clients WHERE client=approvals.client) RETURNING *`,execute[1],p.client,now,now).first();
     const row=updated??await query(env,'SELECT * FROM approvals WHERE id=? AND client=?',execute[1],p.client).first();
-    return row?json(publicRow(row)):json({error:'Not found'},404);
+    return row?json(publicRow(row,now)):json({error:'Not found'},404);
   }
   if(url.pathname==='/api/clients/revoke'&&request.method==='POST'){
     if(!await verifyBearer(request,env.REQUESTER_TOKEN_HASH))return json({error:'Unauthorised'},401);
@@ -105,7 +109,11 @@ async function api(request,env,url,now){
     const p=await readJSON(request);
     if(!jobId(p.id)||!['succeeded','failed'].includes(p.status)||!(p.exit_code===null||Number.isInteger(p.exit_code)&&p.exit_code>=0&&p.exit_code<=255)||typeof p.output!=='string'||bytes(p.output).length>65536||p.status==='succeeded'&&p.exit_code!==0)return json({error:'Invalid result'},400);
     const row=await query(env,"UPDATE approvals SET state=?,completed_at=?,exit_code=?,output=? WHERE id=? AND target_id=? AND target_json=? AND state='claimed' RETURNING id",p.status,now,p.exit_code,p.output,p.id,target.id,JSON.stringify(target)).first();
-    return row?json({ok:true}):json({error:'Claim not found'},409);
+    if(row)return json({ok:true});
+    // Delivery ACK can be lost after the transaction commits. Accept only byte-
+    // identical results from the same enrolled target; never overwrite an outcome.
+    const duplicate=await query(env,"SELECT id FROM approvals WHERE id=? AND target_id=? AND target_json=? AND state=? AND exit_code IS ? AND output=?",p.id,target.id,JSON.stringify(target),p.status,p.exit_code,p.output).first();
+    return duplicate?json({ok:true,duplicate:true}):json({error:'Claim not found or result conflicts'},409);
   }
   return json({error:'Not found'},404);
 }
@@ -119,7 +127,7 @@ async function owner(request,env,url,now,deps){
     const sessions=await query(env,"SELECT id,client,target_json,created_at,expires_at FROM trusted_sessions WHERE revoked_at IS NULL AND expires_at>? ORDER BY expires_at LIMIT 100",now).all();
     const trustedCards=(await Promise.all(sessions.results.map(async t=>{const target=JSON.parse(t.target_json);return '<article><strong>'+escape(target.label)+' · '+escape(target.mode)+'</strong><p>Trusted client <code>'+escape(t.client)+'</code></p><p>Expires '+escape(new Date(t.expires_at).toISOString())+' UTC. Already claimed jobs may continue.</p><form action="/owner/trust/revoke" method="post"><input type="hidden" name="id" value="'+escape(t.id)+'">'+await hidden('/owner/trust/revoke',t.id)+'<button>Revoke trust now</button></form></article>';}))).join('');
     const rows=await query(env,"SELECT * FROM approvals ORDER BY CASE state WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, created_at DESC LIMIT 100").all();
-    const cards=(await Promise.all(rows.results.map(async r=>{const t=rowTarget(r);return '<article><strong>'+escape(t.label)+' · '+escape(t.mode)+' · '+escape(r.state)+(r.trust_session_id?' · trusted session':'')+'</strong><p>Node '+escape(t.node)+' · UID '+t.uid+' · Client '+escape(r.client)+'</p><pre>'+escape(r.command)+'</pre><p>Directory: '+escape(r.cwd)+' · '+r.timeout+'s</p>'+
+    const cards=(await Promise.all(rows.results.map(async r=>{const t=rowTarget(r);return '<article><strong>'+escape(t.label)+' · '+escape(t.mode)+' · '+escape(claimOverdue(r,now)?'outcome unknown — verify target before retry':r.state)+(r.trust_session_id?' · trusted session':'')+'</strong><p>Node '+escape(t.node)+' · UID '+t.uid+' · Client '+escape(r.client)+'</p><pre>'+escape(r.command)+'</pre><p>Directory: '+escape(r.cwd)+' · '+r.timeout+'s</p>'+
       (r.state==='pending'||r.state==='approved'||r.state==='ready'?'<form action="/owner/decide" method="post"><input type="hidden" name="id" value="'+escape(r.id)+'">'+await hidden('/owner/decide',r.id)+
       (r.state==='pending'?(t.mode==='root'?'<p>Root access requires a fresh authenticator code.</p><input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" required>':'')+'<button name="decision" value="approve">Approve once</button><p><label>Trust this client on this exact target for <input type="number" name="minutes" min="1" max="'+maxTrustMinutes(t)+'" value="60" inputmode="numeric"> minutes</label> (up to '+(t.mode==='root'?'24 hours':'7 days')+').</p><p>This grants arbitrary '+escape(t.mode)+' commands until expiry or revocation. '+(t.mode==='root'?'Root has full control of the server. ':'')+'Already running commands are not stopped by revocation.</p><button name="decision" value="trust">Approve and trust for selected period</button>':'')+
       '<button formnovalidate name="decision" value="deny">Deny / revoke</button></form>':'')+(r.output?'<details><summary>Output</summary><pre>'+escape(r.output)+'</pre></details>':'')+'</article>';}))).join('');

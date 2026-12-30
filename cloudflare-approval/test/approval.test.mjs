@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync,readFileSync,rmSync,realpathSync } from 'node:fs';
+import { mkdtempSync,readFileSync,rmSync,realpathSync,symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import {join} from 'node:path';
 import { createHmac, randomBytes } from 'node:crypto';
 import {handle} from '../worker.mjs';
 import {b64,bytes,sha256,verifyTicket,signTicket} from '../protocol.mjs';
-import {executeTicket} from '../agent.mjs';
+import {executeTicket,pollOnce,runShell} from '../agent.mjs';
 import {ownerForms} from '../csrf.mjs';
 
 // D1's prepared/bound statement surface, backed by actual SQLite with the exact
@@ -271,4 +271,102 @@ test('manual root OTP cannot grant a session, client revocation kills trust and 
   assert.equal((await f.submit(f.root,'revoked-client'))[0],403);
   assert.ok(f.db.prepare('SELECT revoked_at FROM trusted_sessions').get().revoked_at);
  }finally{f.db.close();}
+});
+
+
+test('durable result retries through lost ACK and restart without replay; stale claim reports unknown and reconciles',async()=>{
+ const f=await fixture();const dir=mkdtempSync(join(tmpdir(),'perch-result-'));
+ try{
+  const [,job]=await f.submit();await f.decide(job.id,'approve');await f.execute(job.id);
+  const config={target:f.operator,publicKey:f.publicKey,stateDir:realpathSync(dir)};
+  let calls=0,executions=0,loseAck=true;
+  const targetPath='/api/agents/'+f.operator.id+'/';
+  const transport=async(_config,path,body)=>{
+   calls++;const response=await f.req(targetPath+path,{auth:f.opToken,body});
+   assert.equal(response.status,200);
+   const value=await response.json();
+   if(path==='result'&&loseAck){loseAck=false;throw new Error('lost ACK');}
+   return value;
+  };
+  const execute=(envelope,conf)=>executeTicket(envelope,conf,{now:()=>now,execute:async ticket=>{executions++;return {id:ticket.id,status:'succeeded',exit_code:0,output:'exact'};}});
+  await assert.rejects(pollOnce(config,{transport,execute}),/Durable result pending/);
+  assert.equal(executions,1);
+  assert.equal(await pollOnce({...config},{transport,execute}),true);
+  assert.equal(executions,1);assert.equal(calls,3);
+  const conflict=await f.req(targetPath+'result',{auth:f.opToken,body:{id:job.id,status:'succeeded',exit_code:0,output:'different'}});
+  assert.equal(conflict.status,409);
+  const [,orphan]=await f.submit(f.operator,'orphan');await f.decide(orphan.id,'approve');await f.execute(orphan.id);
+  const claimed=await f.claim(f.operator,f.opToken);assert.ok((await claimed.json()).ticket);
+  f.setTime(now+100001);
+  const status=await (await f.req('/api/requests/'+orphan.id+'?client=client-a',{auth:f.token})).json();
+  assert.equal(status.status,'failed');assert.equal(status.phase,'outcome_unknown');assert.equal(status.outcome_unknown,true);assert.match(status.output,/Do not retry/);
+  assert.equal((await (await f.claim(f.operator,f.opToken)).json()).ticket,null);
+  assert.equal((await f.req(targetPath+'result',{auth:f.opToken,body:{id:orphan.id,status:'succeeded',exit_code:0,output:'late'}})).status,200);
+  const reconciled=await (await f.req('/api/requests/'+orphan.id+'?client=client-a',{auth:f.token})).json();
+  assert.equal(reconciled.status,'succeeded');assert.equal(reconciled.outcome_unknown,false);assert.equal(reconciled.output,'late');
+ }finally{f.db.close();rmSync(dir,{recursive:true,force:true});}
+});
+test('verified invalid cwd produces a definitive no-execution result; invalid signatures and replays still reject',async()=>{
+ const f=await fixture();const dir=mkdtempSync(join(tmpdir(),'perch-preflight-'));
+ try{
+  const id=crypto.randomUUID();
+  const t={version:1,id,client:'client-a',target:f.operator,command:'printf must-not-execute',cwd:join(dir,'absent'),timeout:5,approvedAt:now,claimedAt:now,expiresAt:now+60000};
+  const envelope=await signTicket(t,f.privateKey);
+  const conf={target:f.operator,publicKey:f.publicKey,stateDir:realpathSync(dir)};
+  let executions=0;
+  const deps={now:()=>now,execute:async()=>{executions++;}};
+  const result=await executeTicket(envelope,conf,deps);
+  assert.equal(result.status,'failed');assert.match(result.output,/Command was not executed/);assert.equal(executions,0);
+  await assert.rejects(executeTicket(envelope,conf,deps),/already consumed/);
+  const alias=join(dir,'alias');symlinkSync(dir,alias);
+  const aliasTicket=await signTicket({...t,id:crypto.randomUUID(),cwd:alias},f.privateKey);
+  assert.match((await executeTicket(aliasTicket,conf,deps)).output,/Command was not executed/);
+  assert.equal(executions,0);
+  // Actual worker -> signed agent -> persisted result -> worker path.
+  const path='/api/agents/'+f.operator.id+'/';
+  const res=await f.req('/api/requests',{auth:f.token,body:{target_id:f.operator.id,client:'client-a',request_key:'bad-cwd',command:'printf never',cwd:join(dir,'absent'),timeout:5}});
+  const job=await res.json();await f.decide(job.id,'approve');await f.execute(job.id);
+  await pollOnce(conf,{transport:async(_conf,route,body)=>{const r=await f.req(path+route,{auth:f.opToken,body});assert.equal(r.status,200);return r.json();},execute:(e,c)=>executeTicket(e,c,deps)});
+  const state=await (await f.req('/api/requests/'+job.id+'?client=client-a',{auth:f.token})).json();
+  assert.equal(state.status,'failed');assert.match(state.output,/Command was not executed/);assert.equal(state.outcome_unknown,false);assert.equal(executions,0);
+ }finally{f.db.close();rmSync(dir,{recursive:true,force:true});}
+});
+test('transport failure before ACK retains original result; command timeout completes and escaped JSON is bounded',async()=>{
+ const f=await fixture();const dir=mkdtempSync(join(tmpdir(),'perch-transport-'));
+ try{
+  const [,job]=await f.submit();await f.decide(job.id,'approve');await f.execute(job.id);
+  const config={target:f.operator,publicKey:f.publicKey,stateDir:realpathSync(dir)};
+  let executions=0,offline=true;
+  const transport=async(_conf,path,body)=>{
+   if(path==='result'&&offline)throw new Error('disconnected');
+   const res=await f.req('/api/agents/'+f.operator.id+'/'+path,{auth:f.opToken,body});assert.equal(res.status,200);return res.json();
+  };
+  const execute=(envelope,conf)=>executeTicket(envelope,conf,{now:()=>now,execute:async ticket=>{executions++;return {id:ticket.id,status:'succeeded',exit_code:0,output:'stored'};}});
+  await assert.rejects(pollOnce(config,{transport,execute}),/Durable result pending/);
+  await assert.rejects(pollOnce(config,{transport,execute}),/Durable result pending/);assert.equal(executions,1);
+  offline=false;await pollOnce(config,{transport,execute});assert.equal(executions,1);
+  const timed=await runShell({id:crypto.randomUUID(),cwd:'/tmp',command:'sleep 5',timeout:1});
+  assert.equal(timed.status,'failed');assert.match(timed.output,/Timed out/);
+  const noisy=await runShell({id:crypto.randomUUID(),cwd:'/tmp',command:'head -c 65000 /dev/zero',timeout:3});
+  assert.equal(noisy.status,'succeeded');assert.ok(Buffer.byteLength(JSON.stringify(noisy))<100000);
+ }finally{f.db.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('spool write failure retains exact result in memory and pauses claims',async()=>{
+ const f=await fixture(),dir=mkdtempSync(join(tmpdir(),'perch-spool-fail-'));
+ try{
+  const [,job]=await f.submit();await f.decide(job.id,'approve');await f.execute(job.id);
+  const config={target:f.operator,publicKey:f.publicKey,stateDir:realpathSync(dir)};
+  let claims=0,executions=0;
+  const transport=async(_config,path,body)=>{if(path==='claim')claims++;const r=await f.req('/api/agents/'+f.operator.id+'/'+path,{auth:f.opToken,body});assert.equal(r.status,200);return r.json();};
+  const execute=(envelope,conf)=>executeTicket(envelope,conf,{now:()=>now,execute:async ticket=>{executions++;return {id:ticket.id,status:'succeeded',exit_code:0,output:'preserved'};}});
+  const persistResult=()=>{throw new Error('disk full');};
+  await assert.rejects(pollOnce(config,{transport,execute,persistResult}),/spool write failed; new claims paused/);
+  await assert.rejects(pollOnce(config,{transport,execute,persistResult}),/spool write failed; new claims paused/);
+  assert.equal(claims,1);assert.equal(executions,1);
+  await pollOnce(config,{transport,execute});
+  assert.equal(claims,1);assert.equal(executions,1);
+  const jobState=await (await f.req('/api/requests/'+job.id+'?client=client-a',{auth:f.token})).json();
+  assert.equal(jobState.output,'preserved');assert.equal(jobState.status,'succeeded');
+ }finally{f.db.close();rmSync(dir,{recursive:true,force:true});}
 });
