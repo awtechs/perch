@@ -1,6 +1,6 @@
 // Run only on an owner-enrolled target, as the configured OS user. This agent
 // possesses no signing private key and has no local command submission endpoint.
-import { readFileSync, lstatSync, realpathSync, statSync, openSync, closeSync, fsyncSync, writeFileSync } from 'node:fs';
+import { readFileSync, lstatSync, realpathSync, statSync, openSync, closeSync, fsyncSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -22,9 +22,15 @@ export function reserve(dir,id,uid){
 export async function executeTicket(envelope,config,{now=Date.now,actualUid=process.getuid?.(),execute=runShell}={}){
   if(!validTarget(config.target)||actualUid!==config.target.uid)throw new Error('Agent execution identity mismatch');
   const ticket=await verifyTicket(envelope,config.publicKey,config.target,now());
-  // Reject symlinks and changed working directories. This is not a command sandbox.
-  if(realpathSync(ticket.cwd)!==ticket.cwd||!statSync(ticket.cwd).isDirectory())throw new Error('Working directory changed');
+  // Consume the verified identity before any execution or definitive
+  // preflight rejection. Never report a fabricated result for an unverified
+  // ticket or an already consumed ID.
   reserve(config.stateDir,ticket.id,actualUid);
+  try{
+    if(realpathSync(ticket.cwd)!==ticket.cwd||!statSync(ticket.cwd).isDirectory())throw new Error('Directory rejected');
+  }catch{
+    return {id:ticket.id,status:'failed',exit_code:null,output:'Pre-execution validation failed: working directory unavailable or changed. Command was not executed.'};
+  }
   return execute(ticket);
 }
 export function runShell(ticket){
@@ -34,12 +40,15 @@ export function runShell(ticket){
     let output=Buffer.alloc(0),truncated=false,timedOut=false,finished=false;
     function capture(b){const max=65000-output.length;if(max>0)output=Buffer.concat([output,b.subarray(0,max)]);if(b.length>max)truncated=true;}
     function kill(){if(child.pid)try{process.kill(-child.pid,'SIGKILL');}catch{}}
-    const timeout=setTimeout(()=>{timedOut=true;kill();},ticket.timeout*1000);
+    const timeout=setTimeout(()=>{timedOut=true;kill();child.stdout.destroy();child.stderr.destroy();child.unref();done(null,true);},ticket.timeout*1000);
     const done=(code,error)=>{
       if(finished)return;finished=true;clearTimeout(timeout);kill();
       const text=output.toString('utf8')+(truncated?'\n[Truncated]':'')+(timedOut?'\n[Timed out]':'')+(error?'\n[Execution failed]':'');
       // Bound UTF-8 result size even if binary output decoded to replacement characters.
-      const bounded=Buffer.from(text).subarray(0,64000).toString('utf8');
+      // JSON escaping and UTF-8 replacement expansion also count against the
+      // authority's body limit. Bound the actual serialized result.
+      let bounded=Buffer.from(text).subarray(0,64000).toString('utf8');
+      while(Buffer.byteLength(bounded)>65536||Buffer.byteLength(JSON.stringify({id:ticket.id,status:'failed',exit_code:code,output:bounded}))>98000)bounded=bounded.slice(0,Math.floor(bounded.length*0.8));
       resolve({id:ticket.id,status:code===0&&!timedOut&&!error?'succeeded':'failed',exit_code:code,output:bounded});
     };
     child.stdout.on('data',capture);child.stderr.on('data',capture);
@@ -61,19 +70,71 @@ async function call(config,path,body){
   if(!response.ok)throw new Error('Approval authority request failed');
   return response.json();
 }
-export async function pollOnce(config){
-  const {ticket}=await call(config,'claim',{});
+function syncDir(dir){const fd=openSync(dir,'r');try{fsyncSync(fd);}finally{closeSync(fd);}}
+const pendingName='pending-result.json',tempName='pending-result.tmp';
+function pending(config){
+  validateState(config.stateDir,config.target.uid);
+  const path=join(config.stateDir,pendingName);
+  try{
+    const st=lstatSync(path);
+    if(!st.isFile()||st.uid!==config.target.uid||(st.mode&0o077)!==0||st.size>100000)throw new Error('Invalid result spool');
+    const result=JSON.parse(readFileSync(path,'utf8'));
+    if(!jobId(result.id)||!['succeeded','failed'].includes(result.status))throw new Error('Invalid result spool');
+    return result;
+  }catch(error){if(error.code==='ENOENT')return null;throw error;}
+}
+function persist(config,result){
+  validateState(config.stateDir,config.target.uid);
+  const existing=pending(config);
+  if(existing){
+    if(JSON.stringify(existing)!==JSON.stringify(result))throw new Error('Result spool already occupied');
+    syncDir(config.stateDir);return;
+  }
+  const path=join(config.stateDir,tempName);
+  // A crash before the atomic rename may leave a temporary file. Never
+  // interpret it as an execution ticket or overwrite the committed spool.
+  try{unlinkSync(path);}catch(error){if(error.code!=='ENOENT')throw error;}
+  const fd=openSync(path,'wx',0o600);
+  try{writeFileSync(fd,JSON.stringify(result));fsyncSync(fd);}finally{closeSync(fd);}
+  renameSync(path,join(config.stateDir,pendingName));syncDir(config.stateDir);
+}
+async function reportPending(config,transport){
+  const result=pending(config);
+  if(!result)return false;
+  const ack=await transport(config,'result',result);
+  if(ack?.ok!==true)throw new Error('Result was not acknowledged');
+  unlinkSync(join(config.stateDir,pendingName));syncDir(config.stateDir);
+  return true;
+}
+// If fsync fails after the command returns, hold the original result in
+// bounded process memory and pause new claims. A process crash without a
+// committed file is still unknown, never grounds for replay.
+const uncommitted=new Map();
+export async function pollOnce(config,{transport=call,execute=executeTicket,persistResult=persist}={}){
+  // Drain a durable original result first. No new claim can displace it,
+  // and network failure never triggers another execution of a consumed job.
+  const save=()=>{const result=uncommitted.get(config.stateDir);if(!result)return;
+    try{persistResult(config,result);}catch{throw new Error('Result spool write failed; new claims paused');}
+    uncommitted.delete(config.stateDir);
+  };
+  const report=async()=>{try{return await reportPending(config,transport);}catch{throw new Error('Durable result pending; new claims paused');}};
+  save();
+  if(await report())return true;
+  const {ticket}=await transport(config,'claim',{});
   if(!ticket)return false;
-  // Verification failures do not send output or retry; the claim remains consumed.
-  const result=await executeTicket(ticket,config);
-  await call(config,'result',result);
+  const result=await execute(ticket,config);
+  uncommitted.set(config.stateDir,result);save();
+  await report();
   return true;
 }
 if(process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]){
   const config=loadConfig(process.argv[2]);
   // One outstanding command per target agent; no reissuing failed claims.
   while(true){
-    try{await pollOnce(config);}catch{console.error('Perch agent: request failed; consumed jobs are not replayed');}
+    try{await pollOnce(config);}catch(error){
+      const safe=['Result spool write failed; new claims paused','Durable result pending; new claims paused'].includes(error?.message)?error.message:'Request or ticket processing failed; consumed jobs are not replayed';
+      console.error('Perch agent: '+safe);
+    }
     await new Promise(resolve=>setTimeout(resolve,5000));
   }
 }

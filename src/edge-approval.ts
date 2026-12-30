@@ -1,7 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { z } from 'zod';
 const targetSchema=z.object({id:z.string(),node:z.string(),mode:z.enum(['operator','root']),uid:z.number().int(),label:z.string()});
-const statusSchema=z.object({id:z.string().uuid(),status:z.enum(['pending','approved','ready','denied','claimed','succeeded','failed','expired']),target:targetSchema,created_at:z.number(),expires_at:z.number(),output:z.string().nullable(),exit_code:z.number().nullable()});
+const statusSchema=z.object({id:z.string().uuid(),status:z.enum(['pending','approved','ready','denied','claimed','succeeded','failed','expired']),target:targetSchema,created_at:z.number(),expires_at:z.number(),output:z.string().nullable(),exit_code:z.number().nullable(),phase:z.string().optional(),outcome_unknown:z.boolean().optional(),claimed_at:z.number().nullable().optional()});
 const digest=(value:string)=>createHash('sha256').update(value).digest('hex');
 export class EdgeApproval {
   constructor(readonly origin:string,private readonly token:string,private readonly defaultTarget:string,private readonly fetcher:typeof fetch=fetch) {}
