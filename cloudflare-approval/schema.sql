@@ -52,3 +52,8 @@ CREATE TABLE IF NOT EXISTS trusted_sessions (
   revoked_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS trusted_sessions_lookup ON trusted_sessions(client,target_id,expires_at);
+-- Restrict the frequent expiration sweep to open approval states. Existing
+-- completed/expired audit rows remain untouched, and all trust guards remain.
+CREATE INDEX IF NOT EXISTS approvals_open_expiration
+  ON approvals(state, expires_at)
+  WHERE state IN ('pending','approved','ready');
